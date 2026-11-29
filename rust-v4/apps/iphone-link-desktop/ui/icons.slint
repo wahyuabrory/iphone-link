@@ -402,4 +402,28 @@ export component FluentIcon inherits Rectangle {
         image-rendering: smooth;
         colorize: root.icon-color;
     }
+    if root.name == "home-grid" : Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("assets/icons/home-grid.svg");
+        image-fit: contain;
+        image-rendering: smooth;
+        colorize: root.icon-color;
+    }
+    if root.name == "app-switcher" : Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("assets/icons/app-switcher.svg");
+        image-fit: contain;
+        image-rendering: smooth;
+        colorize: root.icon-color;
+    }
+    if root.name == "more-dots" : Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("assets/icons/more-dots.svg");
+        image-fit: contain;
+        image-rendering: smooth;
+        colorize: root.icon-color;
+    }
 }

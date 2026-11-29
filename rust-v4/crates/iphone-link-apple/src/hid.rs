@@ -10,6 +10,7 @@
 //! - Safe >=50s Idle Keep-Awake Micro-Pulse (`[0xE0]`)
 //! - Live Async `HidSession` over `UniversalHidServiceClient` & `IndigoHidClient`
 
+use idevice::RsdService as _;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,10 +18,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use idevice::core_device::TouchscreenContact;
 use idevice::{
     core_device::{
-        IndigoHidClient, KeyboardUsage, MainKeyboardService, TouchscreenContact,
-        UniversalHidServiceClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
+        IndigoHidClient, KeyboardUsage, MainKeyboardService, UniversalHidServiceClient,
+        TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
     },
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
@@ -29,7 +31,8 @@ use idevice::{
 use serde_json::{Map, Number, Value};
 
 pub use crate::physical_stream::{
-    enqueue_physical_hid_command, is_physical_hid_active, physical_hid_telemetry, PhysicalHidCommand,
+    enqueue_physical_hid_command, enqueue_physical_hid_command_nowait, is_physical_hid_active,
+    physical_hid_telemetry, PhysicalHidCommand,
 };
 
 pub const HID_USAGE_PAGE_CONSUMER: u16 = 12; // 0x000C
@@ -49,7 +52,7 @@ pub const KEY_ENTER: u8 = 0x28;
 pub const KEY_TAB: u8 = 0x2B;
 pub const KEY_SPACE: u8 = 0x2C;
 
-pub const LOCK_HOLD_DURATION_MS: u64 = 500; // Calibrated iOS SpringBoard 500 ms press-and-hold (below 1000 ms Siri)
+pub const LOCK_HOLD_DURATION_MS: u64 = 80; // Crisp iPhone Side Button click (avoids 500 ms+ Siri hold cancel)
 pub const LOCK_POST_STEALTH_SETTLE_MS: u64 = 80;
 pub const LOCK_DISPATCH_DEBOUNCE_MS: u64 = 600;
 pub const STEALTH_DIM_STEPS: usize = 16;
@@ -233,9 +236,34 @@ fn linear_touch_swipe(
     steps
 }
 
+fn linear_touch_swipe_rotated(
+    start_x: u16,
+    start_y: u16,
+    end_x: u16,
+    end_y: u16,
+    steps_count: usize,
+    step_ms: u64,
+    hold_end_ms: u64,
+    rotation_deg: u32,
+) -> Vec<TouchStep> {
+    let rot = rotation_deg % 360;
+    let (sx, sy) = inverse_touch_coords(start_x, start_y, rot);
+    let (ex, ey) = inverse_touch_coords(end_x, end_y, rot);
+    linear_touch_swipe(sx, sy, ex, ey, steps_count, step_ms, hold_end_ms)
+}
+
 /// Generate left-edge iOS Back swipe (`x: 2200 -> 38000`, `y: 32768`).
 pub fn swipe_back_steps(steps_count: usize) -> Vec<TouchStep> {
-    linear_touch_swipe(2200, 32768, 38000, 32768, steps_count, 12, 0)
+    linear_touch_swipe_rotated(
+        2200,
+        32768,
+        38000,
+        32768,
+        steps_count,
+        12,
+        0,
+        get_active_rotation_deg(),
+    )
 }
 
 /// Generate bottom-edge iOS Home flick (`y: 65535 -> 18000`, `x: 32768`):
@@ -286,17 +314,18 @@ pub fn build_system_top_edge_swipe_steps(kind: &str, rotation_deg: u32) -> Optio
 /// Generate named system/directional swipe steps (`back`, `home`, `recent`, `notifications`, `control_center`, `left`, `right`, `up`, `down`).
 pub fn swipe_direction_steps(dir: &str) -> Option<Vec<TouchStep>> {
     let norm = dir.trim().to_ascii_lowercase();
+    let rot = get_active_rotation_deg();
     match norm.as_str() {
         "back" => Some(swipe_back_steps(10)),
         "home" => Some(swipe_home_steps()),
         "recent" | "switcher" | "app-switcher" => Some(swipe_recent_app_switcher_steps()),
         "notifications" | "notif" | "control" | "control-center" | "control_center" => {
-            build_system_top_edge_swipe_steps(&norm, get_active_rotation_deg())
+            build_system_top_edge_swipe_steps(&norm, rot)
         }
-        "left" => Some(linear_touch_swipe(49000, 32768, 16000, 32768, 8, 16, 0)),
-        "right" => Some(linear_touch_swipe(16000, 32768, 49000, 32768, 8, 16, 0)),
-        "up" => Some(linear_touch_swipe(32768, 49000, 32768, 16000, 8, 16, 0)),
-        "down" => Some(linear_touch_swipe(32768, 16000, 32768, 49000, 8, 16, 0)),
+        "left" => Some(linear_touch_swipe_rotated(49000, 32768, 16000, 32768, 8, 16, 0, rot)),
+        "right" => Some(linear_touch_swipe_rotated(16000, 32768, 49000, 32768, 8, 16, 0, rot)),
+        "up" => Some(linear_touch_swipe_rotated(32768, 49000, 32768, 16000, 8, 16, 0, rot)),
+        "down" => Some(linear_touch_swipe_rotated(32768, 16000, 32768, 49000, 8, 16, 0, rot)),
         _ => None,
     }
 }
@@ -501,6 +530,30 @@ pub fn ios_shortcut_usage(action: &str) -> Option<u8> {
 
 /// Generate clean sequential Cmd + key HID reports for iOS shortcuts (`[] -> [0xE3] -> [0xE3, key] -> [0xE3] -> []`).
 pub fn generate_ios_shortcut_steps(action: &str) -> Option<Vec<KeyStep>> {
+    if action.trim().eq_ignore_ascii_case("redo") {
+        return Some(vec![
+            KeyStep {
+                keys: vec![],
+                duration_ms: 10,
+            },
+            KeyStep {
+                keys: vec![KEY_CMD_LEFT, KEY_SHIFT_LEFT],
+                duration_ms: 25,
+            },
+            KeyStep {
+                keys: vec![KEY_CMD_LEFT, KEY_SHIFT_LEFT, 0x1D],
+                duration_ms: 45,
+            },
+            KeyStep {
+                keys: vec![KEY_CMD_LEFT, KEY_SHIFT_LEFT],
+                duration_ms: 20,
+            },
+            KeyStep {
+                keys: vec![],
+                duration_ms: 10,
+            },
+        ]);
+    }
     let key = ios_shortcut_usage(action)?;
     Some(vec![
         KeyStep {
@@ -567,11 +620,11 @@ pub fn passcode_keys(raw: &str) -> Vec<Vec<u8>> {
     out
 }
 
-pub const WAKE_SCREEN_SETTLE_MS: u64 = 450;
-pub const FACE_ID_PRE_BYPASS_WAIT_MS: u64 = 600;
-pub const FACE_ID_POST_BYPASS_WAIT_MS: u64 = 550;
-pub const PIN_DIGIT_PRESS_MS: u64 = 22;
-pub const PIN_DIGIT_RELEASE_MS: u64 = 38;
+pub const WAKE_SCREEN_SETTLE_MS: u64 = 750;
+pub const FACE_ID_PRE_BYPASS_WAIT_MS: u64 = 550;
+pub const FACE_ID_POST_BYPASS_WAIT_MS: u64 = 700;
+pub const PIN_DIGIT_PRESS_MS: u64 = 45;
+pub const PIN_DIGIT_RELEASE_MS: u64 = 75;
 
 /// Convert PIN string (digits 0..9 or unshifted chars) to PIN HID keypress steps with calibrated 22ms press and 38ms pause (60ms/digit).
 pub fn generate_pin_keypress_steps(pin: &str) -> Vec<KeyStep> {
@@ -593,28 +646,30 @@ pub fn generate_pin_keypress_steps(pin: &str) -> Vec<KeyStep> {
 
 /// Generate smooth 8-step upward swipe sequence from bottom edge (`y: 65535 -> 22000`) over ~200 ms.
 pub fn generate_lockscreen_swipe_steps() -> Vec<TouchStep> {
-    let mut steps = Vec::with_capacity(10);
+    // Start inside the bottom Home Indicator bar (y=65150, ny=0.994) with small initial steps
+    // so iOS's system edge gesture claims the swipe instead of scrolling Lock Screen notifications.
+    let mut steps = Vec::with_capacity(16);
     steps.push(TouchStep {
         contact: true,
         x: 32768,
-        y: 65535,
-        sleep_ms: 20,
+        y: 65150,
+        sleep_ms: 14,
     });
-    for i in 1..=8u32 {
-        let t = (i as f64) / 8.0;
-        let ease = 1.0 - (1.0 - t).powi(2);
-        let y = (65535.0 - (43535.0 * ease)).round().clamp(22000.0, 65535.0);
+    for i in 1..=14u32 {
+        let t = (i as f64) / 14.0;
+        let ease = t * t * (3.0 - 2.0 * t); // smoothstep: gentle departure from bottom edge
+        let y = (65150.0 - (39150.0 * ease)).round().clamp(26000.0, 65150.0);
         steps.push(TouchStep {
             contact: true,
             x: 32768,
             y: y as u16,
-            sleep_ms: 22,
+            sleep_ms: 12,
         });
     }
     steps.push(TouchStep {
         contact: false,
         x: 32768,
-        y: 22000,
+        y: 26000,
         sleep_ms: 0,
     });
     steps
@@ -934,17 +989,17 @@ impl StealthDimResult {
         obj.insert("stealthDimActive".into(), Value::Bool(self.stealth));
         obj.insert("level".into(), Value::String(self.level.clone()));
         obj.insert("skipped".into(), Value::Bool(self.skipped));
-        obj.insert("steps".into(), Value::Number(Number::PosInt(self.steps as u64)));
+        obj.insert("steps".into(), Value::Number(Number::from(self.steps as u64)));
         obj.insert(
             "usagePage".into(),
-            Value::Number(Number::PosInt(u64::from(HID_USAGE_PAGE_CONSUMER))),
+            Value::Number(Number::from(u64::from(HID_USAGE_PAGE_CONSUMER))),
         );
         let usage = if self.level == "min" {
             HID_USAGE_BRIGHTNESS_DOWN
         } else {
             HID_USAGE_BRIGHTNESS_UP
         };
-        obj.insert("usage".into(), Value::Number(Number::PosInt(u64::from(usage))));
+        obj.insert("usage".into(), Value::Number(Number::from(u64::from(usage))));
         serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
     }
 }
@@ -1084,12 +1139,12 @@ impl LockScreenResult {
         obj.insert("stealthRestored".into(), Value::Bool(self.stealth_restored));
         obj.insert(
             "restoreSteps".into(),
-            Value::Number(Number::PosInt(self.restore_steps as u64)),
+            Value::Number(Number::from(self.restore_steps as u64)),
         );
-        obj.insert("holdMs".into(), Value::Number(Number::PosInt(self.duration_ms)));
+        obj.insert("holdMs".into(), Value::Number(Number::from(self.duration_ms)));
         obj.insert(
             "eventsCount".into(),
-            Value::Number(Number::PosInt(self.button_events.len() as u64)),
+            Value::Number(Number::from(self.button_events.len() as u64)),
         );
         serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1194,17 +1249,17 @@ pub fn lock_trace_json() -> String {
         .unwrap_or_default();
     let entry_to_val = |e: &LockTraceEntry| -> Value {
         let mut o = Map::new();
-        o.insert("seq".into(), Value::Number(Number::PosInt(e.seq)));
-        o.insert("tsMs".into(), Value::Number(Number::PosInt(e.ts_ms)));
+        o.insert("seq".into(), Value::Number(Number::from(e.seq)));
+        o.insert("tsMs".into(), Value::Number(Number::from(e.ts_ms)));
         o.insert("channel".into(), Value::String(e.channel.clone()));
-        o.insert("holdMs".into(), Value::Number(Number::PosInt(e.hold_ms)));
+        o.insert("holdMs".into(), Value::Number(Number::from(e.hold_ms)));
         o.insert(
             "usagePage".into(),
-            Value::Number(Number::PosInt(u64::from(e.usage_page))),
+            Value::Number(Number::from(u64::from(e.usage_page))),
         );
         o.insert(
             "usageCode".into(),
-            Value::Number(Number::PosInt(u64::from(e.usage_code))),
+            Value::Number(Number::from(u64::from(e.usage_code))),
         );
         o.insert(
             "stealthWasActive".into(),
@@ -1213,7 +1268,7 @@ pub fn lock_trace_json() -> String {
         o.insert("stealthRestored".into(), Value::Bool(e.stealth_restored));
         o.insert("dispatched".into(), Value::Bool(e.dispatched));
         o.insert("ok".into(), Value::Bool(e.ok));
-        o.insert("elapsedMs".into(), Value::Number(Number::PosInt(e.elapsed_ms)));
+        o.insert("elapsedMs".into(), Value::Number(Number::from(e.elapsed_ms)));
         o.insert(
             "protocolSteps".into(),
             Value::Array(
@@ -1231,19 +1286,19 @@ pub fn lock_trace_json() -> String {
     root.insert("ok".into(), Value::Bool(true));
     root.insert(
         "lockHoldDurationMs".into(),
-        Value::Number(Number::PosInt(LOCK_HOLD_DURATION_MS)),
+        Value::Number(Number::from(LOCK_HOLD_DURATION_MS)),
     );
     root.insert(
         "lockClampMinMs".into(),
-        Value::Number(Number::PosInt(480)),
+        Value::Number(Number::from(480)),
     );
     root.insert(
         "lockClampMaxMs".into(),
-        Value::Number(Number::PosInt(520)),
+        Value::Number(Number::from(520)),
     );
     root.insert(
         "count".into(),
-        Value::Number(Number::PosInt(entries.len() as u64)),
+        Value::Number(Number::from(entries.len() as u64)),
     );
     root.insert(
         "latest".into(),
@@ -1314,11 +1369,14 @@ pub fn lock_iphone_screen_with_hold(perform_sleep_hold: bool) -> LockScreenResul
     };
     let phys_active = is_physical_hid_active();
     let live_dispatched = if perform_sleep_hold && phys_active {
+        // Send ONLY a crisp 80 ms Side/Power button click (0x0C, 0x0030) with zero trailing
+        // keyboard events (trailing keys wake the just-slept Lock Screen back on for 7 seconds).
         let dispatched = enqueue_physical_hid_command(PhysicalHidCommand::ButtonPress {
             page,
             usage,
             hold_ms: LOCK_HOLD_DURATION_MS,
         });
+        crate::diag_log::record("hid_lock", &format!("power80_only={dispatched}"));
         if !dispatched {
             LAST_LOCK_DISPATCH_MS.store(0, Ordering::SeqCst);
         }
@@ -1423,11 +1481,11 @@ impl WakeUnlockResult {
         obj.insert("dispatched".into(), Value::Bool(self.dispatched));
         obj.insert(
             "swipeSteps".into(),
-            Value::Number(Number::PosInt(self.swipe_steps.len() as u64)),
+            Value::Number(Number::from(self.swipe_steps.len() as u64)),
         );
         obj.insert(
             "pinSteps".into(),
-            Value::Number(Number::PosInt(self.pin_steps.len() as u64)),
+            Value::Number(Number::from(self.pin_steps.len() as u64)),
         );
         serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1478,40 +1536,38 @@ pub fn wake_and_unlock_iphone(passcode: &str) -> WakeUnlockResult {
 
     let mut dispatched = false;
     if is_physical_hid_active() {
-        // 1. Wake screen (ButtonPress + gentle center tap), then 450 ms settle for iPhone 17 Pro iOS 27 display wake
+        // 1. Wake screen cleanly via Consumer Home (0x0C, 0x0040) — NO center screen tap
+        //    so notifications / Live Activities on the Lock Screen are never tapped or scrolled.
         let btn_ok = enqueue_physical_hid_command(PhysicalHidCommand::ButtonPress {
             page,
             usage,
-            hold_ms: 50,
+            hold_ms: 60,
         });
-        let wake_tap = vec![
-            (true, 32768u16, 42000u16, 20u64),
-            (false, 32768u16, 42000u16, 0u64),
-        ];
-        let _ = enqueue_physical_hid_command(PhysicalHidCommand::TouchSequence { steps: wake_tap });
         std::thread::sleep(Duration::from_millis(WAKE_SCREEN_SETTLE_MS));
 
-        // 2. Smooth 8-step bottom-edge swipe-up (y: 65535 -> 22000, ~200 ms)
-        let swipe_seq: Vec<(bool, u16, u16, u64)> = swipe_steps
-            .iter()
-            .map(|s| (s.contact, s.x, s.y, s.sleep_ms))
-            .collect();
-        let swipe_ok = enqueue_physical_hid_command(PhysicalHidCommand::TouchSequence { steps: swipe_seq });
+        // 2. Open Unlock / Passcode sheet via 2nd Consumer Home + Spacebar (bypasses Lock Screen
+        //    notification list completely without any screen swipe that could scroll notifications).
+        let home2_ok = enqueue_physical_hid_command(PhysicalHidCommand::ButtonPress {
+            page,
+            usage,
+            hold_ms: 60,
+        });
+        std::thread::sleep(Duration::from_millis(220));
+        let space_seq = vec![
+            (keypad_wake_key.keys.clone(), keypad_wake_key.duration_ms),
+            (Vec::new(), 40),
+        ];
+        let swipe_ok = home2_ok
+            && enqueue_physical_hid_command(PhysicalHidCommand::KeyboardSequence {
+                steps: space_seq.clone(),
+            });
 
-        // 3. Face ID bypass + passcode sheet settle (600 ms -> bypass nudge + Space -> 550 ms = 1150 ms total)
-        //    followed by isolated 6-digit PIN HID injection (22ms down + 38ms up = 60ms/digit)
+        // 3. If caller supplied PIN digits directly, wait for passcode sheet and inject digits.
         let key_ok = if !clean_digits.is_empty() {
             std::thread::sleep(Duration::from_millis(FACE_ID_PRE_BYPASS_WAIT_MS));
-            let bypass_touch = vec![
-                (true, face_id_bypass_tap.x, face_id_bypass_tap.y, 30u64),
-                (false, face_id_bypass_tap.x, face_id_bypass_tap.y, 30u64),
-            ];
-            let _ = enqueue_physical_hid_command(PhysicalHidCommand::TouchSequence { steps: bypass_touch });
-            let space_seq = vec![
-                (keypad_wake_key.keys.clone(), keypad_wake_key.duration_ms),
-                (Vec::new(), 30),
-            ];
-            let _ = enqueue_physical_hid_command(PhysicalHidCommand::KeyboardSequence { steps: space_seq });
+            let _ = enqueue_physical_hid_command(PhysicalHidCommand::KeyboardSequence {
+                steps: space_seq,
+            });
             std::thread::sleep(Duration::from_millis(FACE_ID_POST_BYPASS_WAIT_MS));
 
             let pin_seq: Vec<(Vec<u8>, u64)> = pin_steps
@@ -1522,7 +1578,18 @@ pub fn wake_and_unlock_iphone(passcode: &str) -> WakeUnlockResult {
         } else {
             true
         };
+        let _ = swipe_steps;
         dispatched = btn_ok && swipe_ok && key_ok;
+        crate::diag_log::record(
+            "wake_unlock",
+            &format!(
+                "pin_len={} btn={} swipe={} key={}",
+                clean_digits.len(),
+                btn_ok,
+                swipe_ok,
+                key_ok
+            ),
+        );
 
         // 4. Fire PLI burst (+0ms, +150ms, +400ms) so unlocked Home Screen appears immediately
         crate::mirror::request_live_pli();
@@ -1705,7 +1772,7 @@ pub fn dpapi_encrypt_pin_b64(pin: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let encrypted = dpapi_encrypt(trimmed.as_bytes())?;
-    Ok(plist::base64_encode(&encrypted))
+    Ok(crate::mirror::base64_encode(&encrypted))
 }
 
 pub fn dpapi_decrypt_pin_b64(b64: &str) -> Result<String, String> {
@@ -1713,8 +1780,8 @@ pub fn dpapi_decrypt_pin_b64(b64: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let raw = plist::base64_decode(trimmed)
-        .map_err(|e| format!("invalid base64 DPAPI payload: {e}"))?;
+    let raw = iphone_link_video::video_hwnd::decode_base64_fast(trimmed)
+        .ok_or_else(|| "invalid base64 DPAPI payload".to_string())?;
     let decrypted = dpapi_decrypt(&raw)?;
     String::from_utf8(decrypted).map_err(|e| format!("decrypted PIN is not valid UTF-8: {e}"))
 }
@@ -1800,7 +1867,7 @@ fn persist_typed_buffer_if_configured(state: &TypedBufferState) {
         "last_active".into(),
         Value::String(state.last_active_line.clone()),
     );
-    obj.insert("timestamp".into(), Value::Number(Number::Float(state.last_timestamp)));
+    obj.insert("timestamp".into(), serde_json::json!(state.last_timestamp));
     let arr = state
         .lines
         .iter()
@@ -2133,9 +2200,14 @@ impl HidSession {
         let (page, code) = btn.usage();
         let indigo = self.ensure_indigo().await?;
         indigo
-            .press_button(u64::from(page), u64::from(code), Duration::from_millis(hold))
+            .send_button(u64::from(page), u64::from(code), idevice::core_device::ButtonState::Down)
             .await
-            .map_err(|e| format!("button: {e}"))
+            .map_err(|e| format!("button down: {e}"))?;
+        tokio::time::sleep(Duration::from_millis(hold)).await;
+        indigo
+            .send_button(u64::from(page), u64::from(code), idevice::core_device::ButtonState::Up)
+            .await
+            .map_err(|e| format!("button up: {e}"))
     }
 
     async fn tap_steps(&mut self, steps: &[KeyStep]) -> Result<(), String> {
@@ -2228,6 +2300,14 @@ pub fn dispatch_physical_touch(contact: bool, x: u16, y: u16) -> bool {
     enqueue_physical_hid_command(PhysicalHidCommand::Touch { contact, x, y })
 }
 
+pub fn dispatch_physical_touch_async(contact: bool, x: u16, y: u16) -> bool {
+    record_user_input_activity(contact);
+    if !is_physical_hid_active() {
+        return false;
+    }
+    enqueue_physical_hid_command_nowait(PhysicalHidCommand::Touch { contact, x, y })
+}
+
 pub fn dispatch_physical_tap(x: u16, y: u16) -> bool {
     record_user_input_activity(false);
     if !is_physical_hid_active() {
@@ -2248,6 +2328,56 @@ pub fn dispatch_physical_touch_steps(steps: &[TouchStep]) -> bool {
         .map(|s| (s.contact, s.x, s.y, s.sleep_ms))
         .collect();
     enqueue_physical_hid_command(PhysicalHidCommand::TouchSequence { steps: raw })
+}
+
+pub fn dispatch_physical_touch_steps_async(steps: &[TouchStep]) -> bool {
+    record_user_input_activity(false);
+    if !is_physical_hid_active() || steps.is_empty() {
+        return false;
+    }
+    let raw: Vec<(bool, u16, u16, u64)> = steps
+        .iter()
+        .map(|s| (s.contact, s.x, s.y, s.sleep_ms))
+        .collect();
+    enqueue_physical_hid_command_nowait(PhysicalHidCommand::TouchSequence { steps: raw })
+}
+
+pub fn dispatch_physical_multitouch_async(contacts: &[TouchscreenContact]) -> bool {
+    let any_down = contacts.iter().any(|c| c.touching);
+    record_user_input_activity(any_down);
+    if !is_physical_hid_active() || contacts.is_empty() {
+        return false;
+    }
+    let raw: Vec<(u8, bool, u16, u16)> = contacts
+        .iter()
+        .take(5)
+        .map(|c| (c.identity, c.touching, c.x, c.y))
+        .collect();
+    enqueue_physical_hid_command_nowait(PhysicalHidCommand::MultiTouch { contacts: raw })
+}
+
+pub fn dispatch_physical_multitouch_frames_async(
+    frames: &[[TouchscreenContact; 2]],
+    step_ms: u64,
+) -> bool {
+    record_user_input_activity(false);
+    if !is_physical_hid_active() || frames.is_empty() {
+        return false;
+    }
+    let last_idx = frames.len().saturating_sub(1);
+    let raw: Vec<(Vec<(u8, bool, u16, u16)>, u64)> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, pair)| {
+            let contacts = vec![
+                (pair[0].identity, pair[0].touching, pair[0].x, pair[0].y),
+                (pair[1].identity, pair[1].touching, pair[1].x, pair[1].y),
+            ];
+            let delay = if i == last_idx { 0 } else { step_ms };
+            (contacts, delay)
+        })
+        .collect();
+    enqueue_physical_hid_command_nowait(PhysicalHidCommand::MultiTouchSequence { frames: raw })
 }
 
 /// Resolves iOS Consumer Page (0x0C) button name -> `(usage_page, usage_code, hold_ms)`.
@@ -2396,6 +2526,18 @@ pub fn dispatch_physical_key_steps(steps: &[KeyStep]) -> bool {
     enqueue_physical_hid_command(PhysicalHidCommand::KeyboardSequence { steps: raw })
 }
 
+pub fn dispatch_physical_key_steps_async(steps: &[KeyStep]) -> bool {
+    record_user_input_activity(false);
+    if !is_physical_hid_active() || steps.is_empty() {
+        return false;
+    }
+    let raw: Vec<(Vec<u8>, u64)> = steps
+        .iter()
+        .map(|s| (s.keys.clone(), s.duration_ms))
+        .collect();
+    enqueue_physical_hid_command_nowait(PhysicalHidCommand::KeyboardSequence { steps: raw })
+}
+
 /// Golden `v4.0.0` parity (`handset/screen.py::spotlight_paste_clipboard_on_iphone`):
 /// Opens iOS Spotlight (`Cmd+Space`), settles 820 ms, clears residual query with single Backspace
 /// (`0x2A`, NO `Cmd+A` so iOS 27 never renders selection handles/balloons), and executes 4-step
@@ -2451,33 +2593,34 @@ pub fn dispatch_spotlight_close() -> bool {
 
 pub fn dispatch_physical_swipe_direction(direction: &str) -> Result<bool, String> {
     let dir = direction.trim().to_ascii_lowercase();
+    let rot = get_active_rotation_deg();
     match dir.as_str() {
         "home" => dispatch_physical_button_name("home", "press"),
         "recent" | "switcher" | "app-switcher" => {
             dispatch_physical_button_name("recent", "press")
         }
         "back" => {
-            let steps = linear_touch_swipe(300, 32768, 28000, 32768, 8, 12, 0);
+            let steps = linear_touch_swipe_rotated(300, 32768, 28000, 32768, 8, 12, 0, rot);
             Ok(dispatch_physical_touch_steps(&steps))
         }
         "left" => {
-            let steps = linear_touch_swipe(52000, 32768, 13000, 32768, 8, 12, 0);
+            let steps = linear_touch_swipe_rotated(52000, 32768, 13000, 32768, 8, 12, 0, rot);
             Ok(dispatch_physical_touch_steps(&steps))
         }
         "right" => {
-            let steps = linear_touch_swipe(13000, 32768, 52000, 32768, 8, 12, 0);
+            let steps = linear_touch_swipe_rotated(13000, 32768, 52000, 32768, 8, 12, 0, rot);
             Ok(dispatch_physical_touch_steps(&steps))
         }
         "up" => {
-            let steps = linear_touch_swipe(32768, 50000, 32768, 15000, 8, 12, 0);
+            let steps = linear_touch_swipe_rotated(32768, 50000, 32768, 15000, 8, 12, 0, rot);
             Ok(dispatch_physical_touch_steps(&steps))
         }
         "down" => {
-            let steps = linear_touch_swipe(32768, 15000, 32768, 50000, 8, 12, 0);
+            let steps = linear_touch_swipe_rotated(32768, 15000, 32768, 50000, 8, 12, 0, rot);
             Ok(dispatch_physical_touch_steps(&steps))
         }
         "notifications" | "notif" | "control" | "control-center" | "control_center" => {
-            let steps = build_system_top_edge_swipe_steps(&dir, get_active_rotation_deg())
+            let steps = build_system_top_edge_swipe_steps(&dir, rot)
                 .ok_or_else(|| format!("Arah gestur tidak dikenal: {direction}"))?;
             let sent = dispatch_physical_touch_steps(&steps);
             crate::mirror::request_live_pli();
@@ -2562,7 +2705,7 @@ pub fn dispatch_airplay_touch_payload_json(
         (contact, dx as u16, dy as u16, is_tap)
     };
 
-    let Ok(val) = serde_json::from_str(body) else {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return (false, 32768, 32768, false, 0);
     };
     if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
@@ -2608,7 +2751,7 @@ pub fn dispatch_airplay_touch_payload_json(
 /// Parses `/mirror/touch` (`/touch`) JSON body (`{events:[...]}` or single `{type,x,y}` / `{nx,ny}`),
 /// dispatches to live physical HID if active, and returns `(ok, last_x, last_y, was_sent, events_count)`.
 pub fn dispatch_touch_payload_json(body: &str, rotation_deg: u32) -> (bool, u16, u16, bool, usize) {
-    let Ok(val) = serde_json::from_str(body) else {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return (false, 32768, 32768, false, 0);
     };
     if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
@@ -2653,7 +2796,7 @@ pub fn dispatch_touch_payload_json(body: &str, rotation_deg: u32) -> (bool, u16,
 
 /// Converts a wheel/scroll JSON payload (`{dy, dx, x, y}`) into a smooth multi-step swipe on physical HID.
 pub fn dispatch_scroll_payload_json(body: &str) -> (bool, bool, usize) {
-    let Ok(val) = serde_json::from_str(body) else {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return (false, false, 0);
     };
     let dy = val
@@ -2688,7 +2831,7 @@ pub fn dispatch_scroll_payload_json(body: &str) -> (bool, bool, usize) {
 
 /// Parses `{"usages": [4, ...]}` integer HID usage array cleanly.
 pub fn parse_u8_usages_from_json(body: &str) -> Option<Vec<u8>> {
-    let val = serde_json::from_str(body).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let arr = val.get("usages")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {

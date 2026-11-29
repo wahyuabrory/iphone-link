@@ -260,6 +260,15 @@ pub struct OcrLineBox {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrRectBox {
+    pub text: String,
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DualPreprocessResult {
     pub width: usize,
@@ -1566,7 +1575,7 @@ mod winrt_com {
         completed_ok
     }
 
-    unsafe fn recognize_rgba_on_mta(rgba: &[u8], width: usize, height: usize) -> Vec<OcrLineBox> {
+    unsafe fn recognize_rgba_on_mta(rgba: &[u8], width: usize, height: usize) -> Vec<super::OcrRectBox> {
         let mut out_lines = Vec::new();
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return out_lines;
@@ -1777,6 +1786,8 @@ mod winrt_com {
                     };
 
                     // Extract line bounding box via IOcrLine::get_Words (slot 6)
+                    let mut min_x = f64::MAX;
+                    let mut max_x = f64::MIN;
                     let mut min_y = f64::MAX;
                     let mut max_y = f64::MIN;
                     let mut words_vec: *mut c_void = ptr::null_mut();
@@ -1803,6 +1814,8 @@ mod winrt_com {
                                     let get_rect: unsafe extern "system" fn(*mut c_void, *mut WinRtRect) -> i32 =
                                         std::mem::transmute(*(*(word_obj as *mut ComObj)).vtable.add(6));
                                     if get_rect(word_obj, &mut rect) >= 0 && rect.height > 0.0 {
+                                        min_x = min_x.min(rect.x as f64);
+                                        max_x = max_x.max((rect.x + rect.width) as f64);
                                         min_y = min_y.min(rect.y as f64);
                                         max_y = max_y.max((rect.y + rect.height) as f64);
                                     }
@@ -1813,15 +1826,20 @@ mod winrt_com {
 
                     let trimmed = text.trim().to_string();
                     if !trimmed.is_empty() {
+                        if min_x == f64::MAX || max_x <= min_x {
+                            min_x = 0.0;
+                            max_x = width as f64;
+                        }
                         if min_y == f64::MAX || max_y <= min_y {
                             min_y = (i as f64) * 28.0;
                             max_y = min_y + 20.0;
                         }
-                        out_lines.push(OcrLineBox {
+                        out_lines.push(super::OcrRectBox {
                             text: trimmed,
+                            min_x,
+                            max_x,
                             min_y,
                             max_y,
-                            height: (max_y - min_y).max(1.0),
                         });
                     }
                 }
@@ -1830,7 +1848,7 @@ mod winrt_com {
         out_lines
     }
 
-    pub fn recognize_rgba_lines(rgba: &[u8], width: usize, height: usize) -> Vec<OcrLineBox> {
+    pub fn recognize_rgba_rects(rgba: &[u8], width: usize, height: usize) -> Vec<super::OcrRectBox> {
         if width == 0 || height == 0 || rgba.len() < width.saturating_mul(height).saturating_mul(4) {
             return Vec::new();
         }
@@ -1849,6 +1867,18 @@ mod winrt_com {
             .ok()
             .and_then(|h| h.join().ok())
             .unwrap_or_default()
+    }
+
+    pub fn recognize_rgba_lines(rgba: &[u8], width: usize, height: usize) -> Vec<OcrLineBox> {
+        recognize_rgba_rects(rgba, width, height)
+            .into_iter()
+            .map(|r| OcrLineBox {
+                text: r.text,
+                min_y: r.min_y,
+                max_y: r.max_y,
+                height: (r.max_y - r.min_y).max(1.0),
+            })
+            .collect()
     }
 }
 
@@ -1913,6 +1943,22 @@ pub fn recognize_rgba_with_winrt_ocr(rgba: &[u8], width: usize, height: usize) -
     #[cfg(windows)]
     {
         winrt_com::recognize_rgba_lines(rgba, width, height)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (rgba, width, height);
+        Vec::new()
+    }
+}
+
+pub fn recognize_rgba_rects_with_winrt_ocr(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<OcrRectBox> {
+    #[cfg(windows)]
+    {
+        winrt_com::recognize_rgba_rects(rgba, width, height)
     }
     #[cfg(not(windows))]
     {
@@ -4694,6 +4740,7 @@ extern "system" {
     fn EmptyClipboard() -> i32;
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
+    fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -4701,6 +4748,23 @@ extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
     fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    fn GlobalSize(hmem: *mut c_void) -> usize;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn DragQueryFileW(hdrop: *mut c_void, ifile: u32, lpszfile: *mut u16, cch: u32) -> u32;
+}
+
+const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
+
+fn register_png_clipboard_format() -> u32 {
+    static PNG_FMT: OnceLock<u32> = OnceLock::new();
+    *PNG_FMT.get_or_init(|| {
+        let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    })
 }
 
 unsafe fn open_clipboard_with_retry() -> bool {
@@ -4777,6 +4841,475 @@ pub fn write_win32_clipboard(text: &str) -> bool {
 
 pub fn get_clipboard_sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Reads copied file paths (`CF_HDROP`) from the Windows clipboard, if any.
+pub fn read_win32_clipboard_files() -> Option<Vec<PathBuf>> {
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+        let handle = GetClipboardData(CF_HDROP);
+        if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let count = DragQueryFileW(handle, 0xFFFF_FFFF, ptr::null_mut(), 0);
+        let mut out = Vec::new();
+        for idx in 0..count.min(16) {
+            let needed = DragQueryFileW(handle, idx, ptr::null_mut(), 0);
+            if needed == 0 || needed > 4096 {
+                continue;
+            }
+            let mut buf = vec![0u16; (needed as usize) + 1];
+            let copied = DragQueryFileW(handle, idx, buf.as_mut_ptr(), buf.len() as u32);
+            if copied > 0 {
+                let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                if !s.is_empty() {
+                    out.push(PathBuf::from(s));
+                }
+            }
+        }
+        CloseClipboard();
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+/// Converts a 24-bit or 32-bit uncompressed Windows `CF_DIB` buffer into PNG bytes.
+pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let width_i = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height_i = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+    if width_i <= 0 || height_i == 0 || width_i > 8192 || height_i.unsigned_abs() > 8192 {
+        return None;
+    }
+    if bpp != 24 && bpp != 32 {
+        return None;
+    }
+    if compression != 0 && compression != 3 {
+        return None;
+    }
+    let width = width_i as usize;
+    let height = height_i.unsigned_abs() as usize;
+    let top_down = height_i < 0;
+    let extra_masks = if header_size == 40 && compression == 3 { 12 } else { 0 };
+    let pixel_offset = header_size.saturating_add(extra_masks).saturating_add(clr_used.saturating_mul(4));
+    let bytes_per_px = (bpp / 8) as usize;
+    let stride = (width.saturating_mul(bytes_per_px).saturating_add(3)) & !3;
+    if pixel_offset.saturating_add(stride.saturating_mul(height)) > dib.len() {
+        return None;
+    }
+    let pixels = &dib[pixel_offset..];
+    let mut rgba = vec![0u8; width * height * 4];
+    let mut any_nonzero_alpha = false;
+    for y in 0..height {
+        let src_row_idx = if top_down { y } else { height - 1 - y };
+        let src_row = &pixels[src_row_idx * stride..src_row_idx * stride + width * bytes_per_px];
+        let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let s = x * bytes_per_px;
+            let d = x * 4;
+            dst_row[d] = src_row[s + 2];     // R
+            dst_row[d + 1] = src_row[s + 1]; // G
+            dst_row[d + 2] = src_row[s];     // B
+            let a = if bytes_per_px == 4 { src_row[s + 3] } else { 255 };
+            if bytes_per_px == 4 && a != 0 {
+                any_nonzero_alpha = true;
+            }
+            dst_row[d + 3] = a;
+        }
+    }
+    if bytes_per_px == 4 && !any_nonzero_alpha {
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width as u32, height as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}
+
+/// Reads an image from the Windows clipboard as PNG bytes (prefers native `"PNG"` format, falls back to `CF_DIB`).
+pub fn read_win32_clipboard_image_png() -> Option<Vec<u8>> {
+    let png_fmt = register_png_clipboard_format();
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+        if png_fmt != 0 {
+            let handle = GetClipboardData(png_fmt);
+            if !handle.is_null() {
+                let sz = GlobalSize(handle);
+                let p = GlobalLock(handle) as *const u8;
+                if !p.is_null() && sz >= 8 && sz <= 25 * 1024 * 1024 {
+                    let bytes = std::slice::from_raw_parts(p, sz).to_vec();
+                    GlobalUnlock(handle);
+                    CloseClipboard();
+                    return Some(bytes);
+                }
+                if !p.is_null() {
+                    GlobalUnlock(handle);
+                }
+            }
+        }
+        let dib_handle = GetClipboardData(CF_DIB);
+        if dib_handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let sz = GlobalSize(dib_handle);
+        let p = GlobalLock(dib_handle) as *const u8;
+        let dib_copy = if !p.is_null() && sz >= 40 && sz <= 64 * 1024 * 1024 {
+            Some(std::slice::from_raw_parts(p, sz).to_vec())
+        } else {
+            None
+        };
+        if !p.is_null() {
+            GlobalUnlock(dib_handle);
+        }
+        CloseClipboard();
+        dib_copy.and_then(|d| dib_to_png_bytes(&d))
+    }
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0 = read_u32(4)? as usize;
+    let count = read_u16(ifd0)? as usize;
+    for i in 0..count.min(256) {
+        let entry = ifd0 + 2 + i * 12;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        if read_u16(entry)? == 0x0112 {
+            let val = read_u16(entry + 8)?;
+            if (1..=8).contains(&val) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn parse_exif_orientation_jpeg(bytes: &[u8]) -> u16 {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return 1;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // Start of Scan (SOS) or EOI: stop scanning metadata headers
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // Standalone markers without length
+        if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        if marker == 0xE1 {
+            let payload = &bytes[pos + 2..pos + seg_len];
+            if payload.len() >= 14 && &payload[0..6] == b"Exif\0\0" {
+                if let Some(ori) = parse_tiff_orientation(&payload[6..]) {
+                    return ori;
+                }
+            }
+        }
+        pos += seg_len;
+    }
+    1
+}
+
+fn parse_exif_orientation_png(bytes: &[u8]) -> u16 {
+    const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 16 || bytes[0..8] != SIG {
+        return 1;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        if data_end + 4 > bytes.len() {
+            break;
+        }
+        if ctype == b"eXIf" {
+            let payload = &bytes[data_start..data_end];
+            let tiff = if payload.starts_with(b"Exif\0\0") {
+                &payload[6..]
+            } else {
+                payload
+            };
+            if let Some(ori) = parse_tiff_orientation(tiff) {
+                return ori;
+            }
+        } else if ctype == b"IEND" {
+            break;
+        }
+        pos = data_end + 4;
+    }
+    1
+}
+
+fn orient_rgba_pixels(rgba: &[u8], w: usize, h: usize, orientation: u16) -> (Vec<u8>, usize, usize) {
+    if orientation <= 1 || orientation > 8 || rgba.len() < w * h * 4 {
+        return (rgba.to_vec(), w, h);
+    }
+    let (dw, dh) = if matches!(orientation, 5 | 6 | 7 | 8) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            let si = (y * w + x) * 4;
+            let di = (dy * dw + dx) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    (out, dw, dh)
+}
+
+fn write_rgba_to_win32_clipboard(rgba: &[u8], w: usize, h: usize, upright_png_opt: Option<&[u8]>) -> bool {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || rgba.len() < w * h * 4 {
+        return false;
+    }
+    let mut dib = Vec::with_capacity(40 + w * h * 4);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&((w * h * 4) as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..h).rev() {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            let r = row[x * 4];
+            let g = row[x * 4 + 1];
+            let b = row[x * 4 + 2];
+            let a = row[x * 4 + 3];
+            dib.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+
+    let encoded_png: Option<Vec<u8>> = if upright_png_opt.is_none() {
+        let mut buf = Vec::new();
+        let ok_enc = {
+            let mut enc = png::Encoder::new(&mut buf, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .ok()
+                .and_then(|mut writer| writer.write_image_data(&rgba[..w * h * 4]).ok())
+                .is_some()
+        };
+        if ok_enc && !buf.is_empty() {
+            Some(buf)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let png_slice = upright_png_opt.or(encoded_png.as_deref());
+    let png_fmt = register_png_clipboard_format();
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return false;
+        }
+        EmptyClipboard();
+        let mut ok = false;
+        let h_dib = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+        if !h_dib.is_null() {
+            let p = GlobalLock(h_dib) as *mut u8;
+            if !p.is_null() {
+                ptr::copy_nonoverlapping(dib.as_ptr(), p, dib.len());
+                GlobalUnlock(h_dib);
+                if !SetClipboardData(CF_DIB, h_dib).is_null() {
+                    ok = true;
+                }
+            }
+        }
+        if png_fmt != 0 {
+            if let Some(png_bytes) = png_slice {
+                let h_png = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len());
+                if !h_png.is_null() {
+                    let p = GlobalLock(h_png) as *mut u8;
+                    if !p.is_null() {
+                        ptr::copy_nonoverlapping(png_bytes.as_ptr(), p, png_bytes.len());
+                        GlobalUnlock(h_png);
+                        let _ = SetClipboardData(png_fmt, h_png);
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Writes a PNG image onto the Windows clipboard as upright `CF_DIB` and `"PNG"` (respecting EXIF orientation).
+pub fn write_win32_clipboard_image_png(png_bytes: &[u8]) -> bool {
+    let orientation = parse_exif_orientation_png(png_bytes);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    if buf.is_empty() {
+        return false;
+    }
+    let Ok(info) = reader.next_frame(&mut buf) else {
+        return false;
+    };
+    let src = &buf[..info.buffer_size()];
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return false;
+    }
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Grayscale => 1usize,
+        _ => return false,
+    };
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &src[y * w * channels..(y + 1) * w * channels];
+        for x in 0..w {
+            let (r, g, b, a) = match channels {
+                4 => (row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]),
+                3 => (row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255),
+                2 => (row[x * 2], row[x * 2], row[x * 2], row[x * 2 + 1]),
+                1 => (row[x], row[x], row[x], 255),
+                _ => (0, 0, 0, 255),
+            };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    if orientation != 1 {
+        let (oriented, ow, oh) = orient_rgba_pixels(&rgba, w, h, orientation);
+        write_rgba_to_win32_clipboard(&oriented, ow, oh, None)
+    } else {
+        write_rgba_to_win32_clipboard(&rgba, w, h, Some(png_bytes))
+    }
+}
+
+/// Decodes a JPEG image (`public.jpeg` from iPhone Photos/pasteboard), applies EXIF Orientation so
+/// portrait/landscape iPhone photos are never rotated sideways, and writes upright `CF_DIB` + `"PNG"`.
+pub fn write_win32_clipboard_image_jpeg(jpeg_bytes: &[u8]) -> bool {
+    let orientation = parse_exif_orientation_jpeg(jpeg_bytes);
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg_bytes));
+    let Ok(pixels) = decoder.decode() else {
+        return false;
+    };
+    let Some(info) = decoder.info() else {
+        return false;
+    };
+    let w = usize::from(info.width);
+    let h = usize::from(info.height);
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return false;
+    }
+    let bpp = pixels.len() / (w * h);
+    if bpp != 3 && bpp != 4 && bpp != 1 {
+        return false;
+    }
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &pixels[y * w * bpp..(y + 1) * w * bpp];
+        for x in 0..w {
+            let (r, g, b, a) = match bpp {
+                4 => (row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]),
+                3 => (row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255),
+                1 => (row[x], row[x], row[x], 255),
+                _ => (0, 0, 0, 255),
+            };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let (oriented, ow, oh) = orient_rgba_pixels(&rgba, w, h, orientation);
+    write_rgba_to_win32_clipboard(&oriented, ow, oh, None)
 }
 
 // ============================================================================

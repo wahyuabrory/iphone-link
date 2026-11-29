@@ -1,5 +1,6 @@
 //! Hotplug USB watcher (`UsbmuxdConnection`) and SpringBoard orientation/lock watchers.
 
+use idevice::RsdService as _;
 use std::collections::HashSet;
 use std::time::Duration;
 

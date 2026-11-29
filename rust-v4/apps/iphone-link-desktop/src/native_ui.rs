@@ -30,13 +30,19 @@ use iphone_link_video::video_hwnd::{
 
 use crate::dcomp_presenter::{
     apply_dcomp_win11_thin_acrylic, atomic_resize_host_window, commit_active_dcomp,
-    create_single_dcomp_host, ensure_dcomp_platform_installed, flush_active_dcomp_ui_frame,
-    query_active_always_on_acrylic_state, query_active_dcomp_state, query_dwm_systembackdrop_type,
-    query_windows_build_number, reset_dcomp_loop_state, sample_active_dcomp_ui_alpha,
-    sample_active_dcomp_ui_pixel, shutdown_active_dcomp_host, sync_active_dcomp_video_layer,
-    trim_active_dcomp_memory, update_active_dcomp_video_offset, DcompHostHooks,
-    DWMSBT_NONE as DCOMP_DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW as DCOMP_DWMSBT_TRANSIENTWINDOW,
-    WIN11_SYSTEMBACKDROP_MIN_BUILD,
+    create_hover_bar_host, create_settings_win_host, create_single_dcomp_host,
+    ensure_dcomp_platform_installed, flush_active_dcomp_ui_frame,
+    flush_active_hover_bar_ui_frame, flush_active_settings_ui_frame,
+    is_cursor_in_hover_bar_or_top_trigger, is_hover_bar_dragging, is_hover_bar_visible,
+    is_settings_win_visible, query_active_always_on_acrylic_state, query_active_dcomp_state,
+    query_dwm_systembackdrop_type, query_windows_build_number, reposition_hover_bar_above_owner,
+    reset_dcomp_loop_state, sample_active_dcomp_ui_alpha, sample_active_dcomp_ui_pixel,
+    set_dcomp_chromeless_backdrop, set_hover_bar_more_open, set_hover_bar_visible,
+    set_settings_win_visible, shutdown_active_dcomp_host, shutdown_active_hover_bar,
+    shutdown_active_settings_win, sync_active_dcomp_rounded_clip, sync_active_dcomp_video_layer,
+    trim_active_dcomp_memory, update_active_dcomp_video_offset, DcompHostHooks, DropHoverEvent,
+    DropPayload, DropPreviewKind, DWMSBT_NONE as DCOMP_DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW as DCOMP_DWMSBT_TRANSIENTWINDOW, WIN11_SYSTEMBACKDROP_MIN_BUILD,
 };
 use crate::i18n::Lang;
 use crate::native_input::{
@@ -50,7 +56,7 @@ use crate::native_video_pipeline::{
 use crate::server_v4;
 use crate::tray_native::{NativeTrayEvent, NativeTrayHost, TrayMenuFlags};
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
     TimerMode, VecModel,
 };
 
@@ -931,6 +937,138 @@ pub fn compute_active_video_physical_rect_with_drawer_w_and_mode(
         let x = ((stage_w.saturating_sub(w)) / 2) as i32;
         let y = stage_y + ((stage_h.saturating_sub(h)) / 2) as i32;
         (x, y, w, h)
+    };
+
+    clamp_video_rect_to_stage(ActiveVideoPhysicalRect {
+        x: vx,
+        y: vy,
+        width: vw,
+        height: vh,
+        stage_x: 0,
+        stage_y,
+        stage_width: stage_w,
+        stage_height: stage_h,
+    })
+}
+
+static LIVE_CHROMELESS_MIRROR: AtomicBool = AtomicBool::new(false);
+static LIVE_TOP_BAR_HOVERED: AtomicBool = AtomicBool::new(false);
+static LIVE_ASPECT_SNAP_KEY: Mutex<(u32, u32, u16, bool)> = Mutex::new((0, 0, 0, false));
+
+/// Computes exact phone aspect ratio `(width / height)` from live stream dimensions & orientation.
+pub fn compute_phone_aspect_ratio(
+    video_src_w: u32,
+    video_src_h: u32,
+    rotation_deg: u16,
+    is_landscape: bool,
+    is_airplay_mode: bool,
+    device_profile: &str,
+) -> f64 {
+    let (raw_w, raw_h) = if video_src_w > 0 && video_src_h > 0 {
+        (video_src_w as f64, video_src_h as f64)
+    } else if device_profile.trim().eq_ignore_ascii_case("ipad") {
+        (1640.0, 2360.0)
+    } else {
+        (1202.0, 2598.0)
+    };
+    let swapped = rotation_deg % 180 == 90 || (video_src_w == 0 && is_landscape);
+    let (eff_w, eff_h) = if is_airplay_mode && video_src_w > 0 && video_src_h > 0 {
+        if is_landscape {
+            (raw_w.max(raw_h), raw_w.min(raw_h))
+        } else {
+            (raw_w.min(raw_h), raw_w.max(raw_h))
+        }
+    } else if swapped {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    (eff_w / eff_h.max(1.0)).clamp(0.25, 4.0)
+}
+
+/// Computes GPU rounded-corner radius in physical pixels for all 4 sides of the mirroring window.
+pub fn compute_iphone_corner_radius_px(
+    cw: u32,
+    ch: u32,
+    scale: f32,
+    chromeless: bool,
+    is_fullscreen: bool,
+) -> f32 {
+    if is_fullscreen || !chromeless {
+        return 0.0;
+    }
+    let s = if scale.is_finite() && scale > 0.25 { scale } else { 1.0 };
+    let short_edge = cw.min(ch) as f32;
+    (short_edge * 0.115).clamp(24.0 * s, 50.0 * s)
+}
+
+/// Computes physical video rect for macOS-style mirroring:
+/// - Zero permanent bottom bar (`bottom_inset = 0`)
+/// - When `chromeless_mirror == true`: zero top bar inset (`stage_y = 0`), video fills 100% edge-to-edge
+///   when windowed (paired with `WM_SIZING` fixed aspect lock) and centers cleanly in fullscreen.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_chromeless_active_video_rect(
+    client_w: u32,
+    client_h: u32,
+    scale_factor: f32,
+    drawer_w_logical: f32,
+    is_fullscreen: bool,
+    is_landscape: bool,
+    chromeless_mirror: bool,
+    video_src_w: u32,
+    video_src_h: u32,
+    rotation_deg: u16,
+    fit_mode: FitMode,
+    is_airplay_mode: bool,
+    device_profile: &str,
+) -> ActiveVideoPhysicalRect {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let cw = client_w.max(16);
+    let ch = client_h.max(64);
+    let stage_y = if chromeless_mirror {
+        0i32
+    } else {
+        (NATIVE_TOP_BAR_HEIGHT * scale).round() as i32
+    };
+    let stage_h = (ch as i32 - stage_y).max(16) as u32;
+    let dw = drawer_w_logical.clamp(0.0, NATIVE_DRAWER_WIDTH);
+    let drawer_px = if dw <= 0.001 {
+        0u32
+    } else {
+        (dw * scale).round() as u32
+    };
+    let stage_w = cw.saturating_sub(drawer_px).clamp(16, cw);
+
+    let target_aspect = compute_phone_aspect_ratio(
+        video_src_w,
+        video_src_h,
+        rotation_deg,
+        is_landscape,
+        is_airplay_mode,
+        device_profile,
+    );
+    let stage_aspect = (stage_w as f64) / (stage_h as f64);
+    let fill_stage = !is_fullscreen
+        && (chromeless_mirror
+            || fit_mode == FitMode::EdgeToEdge
+            || ((target_aspect - stage_aspect).abs() / stage_aspect) < 0.05);
+
+    let (vx, vy, vw, vh) = if fill_stage {
+        (0, stage_y, stage_w, stage_h)
+    } else {
+        let mut vh = stage_h;
+        let mut vw = ((vh as f64) * target_aspect).round().min(stage_w as f64).max(16.0) as u32;
+        if vw >= stage_w {
+            vw = stage_w;
+            vh = ((vw as f64) / target_aspect).round().min(stage_h as f64).max(16.0) as u32;
+        }
+        let left = ((stage_w.saturating_sub(vw)) / 2) as i32;
+        let top = stage_y + ((stage_h.saturating_sub(vh)) / 2) as i32;
+        (left, top, vw, vh)
     };
 
     clamp_video_rect_to_stage(ActiveVideoPhysicalRect {
@@ -2075,8 +2213,8 @@ fn compute_resize_preserve_origin_rect(
             let _ = (api.get_window_rect)(hwnd, &mut cur);
         }
     }
-    let phys_w = (logical_w * scale).round().min((wa.width() - 16) as f32).max(320.0) as i32;
-    let phys_h = (logical_h * scale).round().min((wa.height() - 16) as f32).max(400.0) as i32;
+    let phys_w = (logical_w * scale).round().min((wa.width() - 16) as f32).max(180.0) as i32;
+    let phys_h = (logical_h * scale).round().min((wa.height() - 16) as f32).max(180.0) as i32;
     let mut x = cur.left;
     let mut y = cur.top;
     if x + phys_w > wa.right {
@@ -2418,6 +2556,7 @@ fn execute_lock_screen_action(
 
 /// Executes Wake + Unlock with optional UI PIN digits (falling back to DPAPI stored PIN on server)
 /// without logging plaintext PIN or mutating typed history buffers.
+#[cfg(test)]
 fn execute_wake_unlock_action(
     state: &Arc<Mutex<server_v4::AppState>>,
     web_dir: &Path,
@@ -3301,29 +3440,102 @@ fn sync_dcomp_video_layout(
     force_visible: Option<bool>,
 ) -> ActiveVideoPhysicalRect {
     let scale = query_hwnd_scale(hwnd);
-    let (cw, ch) = read_live_hwnd_client_phys_size(hwnd);
+    let (mut cw, mut ch) = read_live_hwnd_client_phys_size(hwnd);
     let drawer_open = ui.get_drawer_open();
     let is_fullscreen = ui.get_is_fullscreen();
     let is_landscape = ui.get_is_landscape();
     let rot_deg = ui.get_rotation_deg().clamp(0, 359) as u16;
     let fit_mode = fit_mode_to_enum(&ui.get_fit_mode().to_string());
+    let profile = ui.get_device_profile().to_string();
     let tel = pipeline.telemetry();
 
+    let phase = ui.get_phase().to_string();
+    let stage = ui.get_stage().to_string();
+    let was_visible = ui.get_video_layer_active();
+    let vis = force_visible.unwrap_or_else(|| {
+        should_video_hwnd_be_visible(&phase, &stage) && ui.get_first_frame_ready()
+    });
+    // Settings now opens in its own standalone SettingsWindow — NEVER break chromeless mode or resize the phone!
+    let _ = drawer_open;
+    let chromeless = vis;
+    let prev_chromeless = LIVE_CHROMELESS_MIRROR.swap(chromeless, Ordering::SeqCst);
+    ui.set_chromeless_mirror(chromeless);
+    if !chromeless {
+        LIVE_TOP_BAR_HOVERED.store(false, Ordering::SeqCst);
+        ui.set_top_bar_hovered(false);
+        set_hover_bar_more_open(false);
+        set_hover_bar_visible(false);
+    }
+
+    // Auto-snap windowed mirroring frame to exact phone aspect ratio (zero side blanks, zero stretch)
+    if chromeless && !is_fullscreen && hwnd != 0 {
+        let snap_key = (tel.width, tel.height, rot_deg, is_landscape);
+        let key_changed = {
+            let mut g = LIVE_ASPECT_SNAP_KEY.lock().unwrap_or_else(|e| e.into_inner());
+            if !prev_chromeless || *g != snap_key {
+                *g = snap_key;
+                true
+            } else {
+                false
+            }
+        };
+        let target_aspect = compute_phone_aspect_ratio(
+            tel.width,
+            tel.height,
+            rot_deg,
+            is_landscape,
+            mirror::is_airplay_active(),
+            &profile,
+        );
+        let cur_aspect = (cw as f64) / (ch.max(1) as f64);
+        if (cur_aspect - target_aspect).abs() / target_aspect > 0.015 {
+            let wa = query_work_area(hwnd);
+            let max_h_log = ((wa.height() as f32) / scale) - 32.0;
+            let base_h_log = if !prev_chromeless {
+                if is_landscape { 420.0 } else { 748.0 }
+            } else if key_changed && is_landscape != (cw > ch) {
+                if is_landscape { 420.0 } else { 748.0 }
+            } else {
+                ((ch as f32) / scale).clamp(240.0, max_h_log.max(260.0))
+            };
+            let target_h_log = base_h_log.min(max_h_log).max(240.0);
+            let target_w_log = ((target_h_log as f64) * target_aspect).round() as f32;
+            let (tx, ty, tw, th) = compute_resize_preserve_origin_rect(hwnd, target_w_log, target_h_log);
+            if atomic_resize_host_window(hwnd, tx, ty, tw, th) {
+                cw = tw;
+                ch = th;
+            }
+        }
+    } else if !vis {
+        if let Ok(mut g) = LIVE_ASPECT_SNAP_KEY.lock() {
+            *g = (0, 0, 0, false);
+        }
+    }
+
+    set_dcomp_chromeless_backdrop(hwnd, chromeless && !is_fullscreen, ui.get_dark_mode(), is_fullscreen);
+    let corner_r = compute_iphone_corner_radius_px(cw, ch, scale, chromeless, is_fullscreen);
+    sync_active_dcomp_rounded_clip(cw, ch, corner_r);
+    ui.set_corner_radius_px(corner_r / scale);
+
     let prev_rect = active_rect_shared.lock().ok().map(|g| *g);
-    let (rect, rect_changed) = compute_fullscreen_landscape_resync_rect(
-        prev_rect,
+    let rect = compute_chromeless_active_video_rect(
         cw,
         ch,
         scale,
-        drawer_open,
+        0.0,
         is_fullscreen,
         is_landscape,
+        chromeless,
         tel.width,
         tel.height,
         rot_deg,
         fit_mode,
         mirror::is_airplay_active(),
+        &profile,
     );
+    let rect_changed = prev_rect
+        .map(|p| (p.x, p.y, p.width, p.height) != (rect.x, rect.y, rect.width, rect.height))
+        .unwrap_or(true);
     airplay::set_trace_last_active_video_rect(
         rect.x,
         rect.y,
@@ -3338,13 +3550,6 @@ fn sync_dcomp_video_layout(
     ui.set_video_hole_y((rect.y as f32) / scale);
     ui.set_video_hole_w((rect.width as f32) / scale);
     ui.set_video_hole_h((rect.height as f32) / scale);
-
-    let phase = ui.get_phase().to_string();
-    let stage = ui.get_stage().to_string();
-    let was_visible = ui.get_video_layer_active();
-    let vis = force_visible.unwrap_or_else(|| {
-        should_video_hwnd_be_visible(&phase, &stage) && ui.get_first_frame_ready()
-    });
     ui.set_video_layer_active(vis);
 
     if vis {
@@ -3496,6 +3701,71 @@ fn format_status_pill(phase: &str, stage: &str, airplay_active: bool, lang_en: b
 #[inline]
 pub fn clamp_trackpad_speed_pct(raw: i32) -> i32 {
     raw.clamp(30, 200)
+}
+
+#[derive(Default)]
+struct PendingSliderPersist {
+    trackpad_body: Option<String>,
+    volume_body: Option<String>,
+    crop_body: Option<String>,
+}
+
+static SLIDER_PERSIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SLIDER_PERSIST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SLIDER_PERSIST_PENDING: OnceLock<Mutex<PendingSliderPersist>> = OnceLock::new();
+
+/// Coalesces rapid slider drags (Speed Sensitivity, AirPlay Volume, Crop) into a single
+/// debounced disk write (~220 ms after rest) so dragging never spawns per-pixel threads
+/// or starves `state.lock()` with concurrent DPAPI + `fsync` writes.
+fn schedule_debounced_slider_settings_persist(
+    state: &Arc<Mutex<server_v4::AppState>>,
+    web_dir: &Path,
+    body: String,
+) {
+    let pending = SLIDER_PERSIST_PENDING.get_or_init(|| Mutex::new(PendingSliderPersist::default()));
+    if let Ok(mut g) = pending.lock() {
+        if body.contains("trackpadSpeed") {
+            g.trackpad_body = Some(body);
+        } else if body.contains("audioVolume") {
+            g.volume_body = Some(body);
+        } else {
+            g.crop_body = Some(body);
+        }
+    }
+    SLIDER_PERSIST_GEN.fetch_add(1, Ordering::SeqCst);
+    if SLIDER_PERSIST_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let st_t = state.clone();
+    let wd_t = web_dir.to_path_buf();
+    std::thread::spawn(move || {
+        loop {
+            let gen_before = SLIDER_PERSIST_GEN.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(220));
+            if SLIDER_PERSIST_GEN.load(Ordering::SeqCst) != gen_before {
+                continue;
+            }
+            let bodies: Vec<String> = if let Ok(mut g) = pending.lock() {
+                [g.trackpad_body.take(), g.volume_body.take(), g.crop_body.take()]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for b in bodies {
+                let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/settings", &b);
+            }
+            SLIDER_PERSIST_ACTIVE.store(false, Ordering::SeqCst);
+            // Re-check for a final update racing right before clearing ACTIVE.
+            if SLIDER_PERSIST_GEN.load(Ordering::SeqCst) != gen_before
+                && !SLIDER_PERSIST_ACTIVE.swap(true, Ordering::SeqCst)
+            {
+                continue;
+            }
+            break;
+        }
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3669,6 +3939,1395 @@ fn schedule_fb_reset(ui_weak: slint::Weak<MainWindow>, reset_fn: impl Fn(&MainWi
     Timer::single_shot(Duration::from_millis(1800), move || {
         if let Some(u) = ui_weak.upgrade() {
             reset_fn(&u);
+        }
+    });
+}
+
+const MAX_PASTEBOARD_FILE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_IPHONE_FILE_XFER_BYTES: usize = 200 * 1024 * 1024;
+static LAST_SYNCED_WIN_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_PUSHED_TO_IPHONE_SEQ: AtomicU32 = AtomicU32::new(0);
+static PASTEBOARD_SESSION_SYNCED: AtomicBool = AtomicBool::new(false);
+static PC_CLIP_SYNC_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static MIRROR_TOAST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AUTO_PIN_ARMED: AtomicBool = AtomicBool::new(false);
+static AUTO_PIN_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static AUTO_PIN_WATCHER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_SWIPE_AUTOFILL_EPOCH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_VIDEO_VIEW: OnceLock<
+    Mutex<Option<std::sync::Weak<Mutex<iphone_link_video::video_hwnd::LiveVideoHwnd>>>>,
+> = OnceLock::new();
+
+fn active_video_view_slot()
+-> &'static Mutex<Option<std::sync::Weak<Mutex<iphone_link_video::video_hwnd::LiveVideoHwnd>>>> {
+    ACTIVE_VIDEO_VIEW.get_or_init(|| Mutex::new(None))
+}
+
+fn set_active_video_view_weak(
+    weak: Option<std::sync::Weak<Mutex<iphone_link_video::video_hwnd::LiveVideoHwnd>>>,
+) {
+    if let Ok(mut g) = active_video_view_slot().lock() {
+        *g = weak;
+    }
+}
+
+fn capture_live_rgba_for_ocr(max_w: u32, max_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let weak = active_video_view_slot().lock().ok()?.clone()?;
+    let arc = weak.upgrade()?;
+    let mut view = arc.lock().ok()?;
+    view.capture_latest_frame_rgba_thumbnail(max_w, max_h)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockScreenPhase {
+    PasscodeReady,
+    FaceIdScanning,
+    LockScreenClock,
+    UnlockedOrOther,
+}
+
+fn looks_like_lockscreen_clock_line(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 4 || t.len() > 5 {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let (h_str, m_str) = if let Some((h, m)) = t.split_once(':') {
+        (h, m)
+    } else if let Some((h, m)) = t.split_once('.') {
+        (h, m)
+    } else {
+        return false;
+    };
+    let _ = bytes;
+    if !(1..=2).contains(&h_str.len()) || m_str.len() != 2 {
+        return false;
+    }
+    h_str.chars().all(|c| c.is_ascii_digit())
+        && m_str.chars().all(|c| c.is_ascii_digit())
+        && h_str.parse::<u32>().is_ok_and(|h| h <= 23)
+        && m_str.parse::<u32>().is_ok_and(|m| m <= 59)
+}
+
+fn classify_lock_screen_ocr(
+    lines: &[crate::ocr_engine::OcrLineBox],
+    _img_w: f64,
+    img_h: f64,
+) -> (LockScreenPhase, Option<[f64; 4]>, Option<(f64, f64)>) {
+    let mut combined = String::new();
+    let mut row0_ys: Vec<f64> = Vec::new();
+    let mut row1_ys: Vec<f64> = Vec::new();
+    let mut row2_ys: Vec<f64> = Vec::new();
+    let mut row3_ys: Vec<f64> = Vec::new();
+    let mut keypad_hits = 0usize;
+    let mut digit_hits = 0usize;
+    let mut saw_emerg_bottom = false;
+    let mut saw_cancel_bottom = false;
+    let mut saw_top_clock = false;
+    let mut face_id_box: Option<(f64, f64)> = None;
+
+    let ih = img_h.max(1.0);
+
+    for line in lines {
+        let low = line.text.trim().to_ascii_lowercase();
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&low);
+        let y_norm = ((line.min_y + line.max_y) * 0.5) / ih;
+        let h_norm = (line.max_y - line.min_y).max(0.0) / ih;
+
+        if face_id_box.is_none() && low.contains("face id") {
+            face_id_box = Some((0.50, y_norm.clamp(0.10, 0.65)));
+        }
+        if (0.07..=0.35).contains(&y_norm)
+            && h_norm >= 0.040
+            && looks_like_lockscreen_clock_line(&low)
+        {
+            saw_top_clock = true;
+        }
+        if y_norm >= 0.76 {
+            if low.contains("emergency") || low.contains("darurat") {
+                saw_emerg_bottom = true;
+            }
+            if low.contains("cancel")
+                || low.contains("batal")
+                || low.contains("delete")
+                || low.contains("hapus")
+            {
+                saw_cancel_bottom = true;
+            }
+        }
+        if (0.34..=0.84).contains(&y_norm) {
+            if low.contains("abc") || low.contains("def") {
+                keypad_hits += 1;
+                row0_ys.push((y_norm - 0.022).clamp(0.34, 0.54));
+            }
+            if low.contains("ghi") || low.contains("jkl") || low.contains("mno") {
+                keypad_hits += 1;
+                row1_ys.push((y_norm - 0.022).clamp(0.44, 0.66));
+            }
+            if low.contains("pqrs") || low.contains("tuv") || low.contains("wxyz") {
+                keypad_hits += 1;
+                row2_ys.push((y_norm - 0.022).clamp(0.54, 0.76));
+            }
+            // Also detect individual keypad digits (1..9, 0) for models/wallpapers where tiny ABC/DEF sublabels miss OCR
+            let trimmed = low.trim();
+            if trimmed.len() == 1 {
+                match trimmed.as_bytes()[0] {
+                    b'1' | b'2' | b'3' => {
+                        digit_hits += 1;
+                        row0_ys.push(y_norm);
+                    }
+                    b'4' | b'5' | b'6' => {
+                        digit_hits += 1;
+                        row1_ys.push(y_norm);
+                    }
+                    b'7' | b'8' | b'9' => {
+                        digit_hits += 1;
+                        row2_ys.push(y_norm);
+                    }
+                    b'0' if y_norm >= 0.64 => {
+                        digit_hits += 1;
+                        row3_ys.push(y_norm);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let has_passcode_title = combined.contains("enter passcode")
+        || combined.contains("masukkan kode sandi")
+        || combined.contains("kode sandi")
+        || combined.contains("passcode")
+        || combined.contains("try face id again")
+        || combined.contains("coba face id lagi");
+    let has_emerg_cancel = (saw_emerg_bottom && saw_cancel_bottom)
+        || (saw_emerg_bottom && (keypad_hits >= 1 || digit_hits >= 2 || lines.len() <= 5))
+        || ((combined.contains("emergency") || combined.contains("darurat"))
+            && (combined.contains("cancel")
+                || combined.contains("batal")
+                || combined.contains("delete")
+                || combined.contains("hapus")));
+
+    if has_passcode_title || has_emerg_cancel || keypad_hits >= 2 || digit_hits >= 4 {
+        let avg = |xs: &[f64]| -> Option<f64> {
+            if xs.is_empty() {
+                None
+            } else {
+                Some(xs.iter().sum::<f64>() / (xs.len() as f64))
+            }
+        };
+        let calibrated = match (avg(&row0_ys), avg(&row1_ys), avg(&row2_ys), avg(&row3_ys)) {
+            (Some(c0), _, Some(c2), r3) => {
+                let c0 = c0.clamp(0.35, 0.52);
+                let c2 = c2.clamp(0.55, 0.76);
+                let step = (c2 - c0) * 0.5;
+                if (0.085..=0.16).contains(&step) {
+                    let c3 = r3.unwrap_or(c2 + step).clamp(0.68, 0.88);
+                    Some([c0, c0 + step, c2, c3])
+                } else {
+                    None
+                }
+            }
+            (Some(c0), Some(c1), None, r3) => {
+                let c0 = c0.clamp(0.35, 0.52);
+                let c1 = c1.clamp(0.45, 0.65);
+                let step = c1 - c0;
+                if (0.085..=0.16).contains(&step) {
+                    let c3 = r3.unwrap_or(c1 + step * 2.0).clamp(0.68, 0.88);
+                    Some([c0, c1, c1 + step, c3])
+                } else {
+                    None
+                }
+            }
+            (None, Some(c1), Some(c2), r3) => {
+                let c1 = c1.clamp(0.45, 0.65);
+                let c2 = c2.clamp(0.55, 0.76);
+                let step = c2 - c1;
+                if (0.085..=0.16).contains(&step) {
+                    let c3 = r3.unwrap_or(c2 + step).clamp(0.68, 0.88);
+                    Some([(c1 - step).clamp(0.35, 0.52), c1, c2, c3])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        return (LockScreenPhase::PasscodeReady, calibrated, face_id_box);
+    }
+
+    if combined.contains("face id")
+        || combined.contains("looking for")
+        || combined.contains("mencari")
+        || combined.contains("try again")
+        || combined.contains("coba lagi")
+    {
+        return (LockScreenPhase::FaceIdScanning, None, face_id_box);
+    }
+    if combined.contains("swipe up")
+        || combined.contains("gesek ke atas")
+        || combined.contains("usap ke atas")
+        || saw_top_clock
+    {
+        return (LockScreenPhase::LockScreenClock, None, None);
+    }
+    (LockScreenPhase::UnlockedOrOther, None, None)
+}
+
+/// Detects iOS Secure Window DRM blackout (`SBLockScreenPasscodeView`): samples the interior
+/// keypad band (`x = 0.08..0.92`, `y = 0.14..0.88`) so a bright status bar, Dynamic Island,
+/// or home indicator never masks the blackout.
+fn is_secure_passcode_blackout(rgba: &[u8], w: u32, h: u32) -> bool {
+    let wf = w as usize;
+    let hf = h as usize;
+    if wf < 16 || hf < 32 || rgba.len() < wf * hf * 4 {
+        return false;
+    }
+    let x0 = (wf * 8) / 100;
+    let x1 = ((wf * 92) / 100).max(x0 + 1);
+    let y0 = (hf * 14) / 100;
+    let y1 = ((hf * 88) / 100).max(y0 + 1);
+    let step_x = ((x1 - x0) / 24).max(1);
+    let step_y = ((y1 - y0) / 36).max(1);
+    let mut sampled = 0u64;
+    let mut dark = 0u64;
+    let mut sum_luma = 0u64;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let off = (y * wf + x) * 4;
+            let r = rgba[off] as u64;
+            let g = rgba[off + 1] as u64;
+            let b = rgba[off + 2] as u64;
+            let mx = r.max(g).max(b);
+            sum_luma += (r * 3 + g * 6 + b) / 10;
+            if mx < 22 {
+                dark += 1;
+            }
+            sampled += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    sampled > 0 && (sum_luma / sampled) < 12 && (dark * 100 / sampled) >= 94
+}
+
+fn dispatch_passcode_touch_keypad(pin: &str, rows_opt: Option<[f64; 4]>, rot_deg: u16) -> bool {
+    let digits: String = pin.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    // Exact Face ID iPhone SBUIPasscodeLockNumberPad circle centers
+    const COLS: [f64; 3] = [0.251, 0.500, 0.749];
+    let rows = rows_opt.unwrap_or([0.428, 0.532, 0.636, 0.740]);
+    let mut steps: Vec<iphone_link_apple::hid::TouchStep> = Vec::with_capacity(digits.len() * 2);
+    for ch in digits.chars() {
+        let (col, row) = match ch {
+            '1' => (0, 0),
+            '2' => (1, 0),
+            '3' => (2, 0),
+            '4' => (0, 1),
+            '5' => (1, 1),
+            '6' => (2, 1),
+            '7' => (0, 2),
+            '8' => (1, 2),
+            '9' => (2, 2),
+            '0' => (1, 3),
+            _ => continue,
+        };
+        let (hx, hy) =
+            crate::native_input::stage_norm_to_ios_hid(COLS[col], rows[row], u32::from(rot_deg));
+        steps.push(iphone_link_apple::hid::TouchStep {
+            contact: true,
+            x: hx,
+            y: hy,
+            sleep_ms: 55,
+        });
+        steps.push(iphone_link_apple::hid::TouchStep {
+            contact: false,
+            x: hx,
+            y: hy,
+            sleep_ms: 110,
+        });
+    }
+    if steps.is_empty() {
+        return false;
+    }
+    iphone_link_apple::hid::dispatch_physical_touch_steps(&steps)
+}
+
+/// Nudges an active Face ID scan straight to the Enter Passcode keypad WITHOUT pressing
+/// Consumer Home (pressing Home cancels/restarts Face ID back to the Lock Screen).
+fn nudge_face_id_to_passcode(face_id_box: Option<(f64, f64)>, rot_deg: u16) {
+    if let Some((fx, fy)) = face_id_box {
+        dispatch_stage_tap(fx, fy, rot_deg);
+    } else {
+        let space = [
+            iphone_link_apple::hid::KeyStep {
+                keys: vec![0x2C],
+                duration_ms: 40,
+            },
+            iphone_link_apple::hid::KeyStep {
+                keys: Vec::new(),
+                duration_ms: 30,
+            },
+        ];
+        let _ = iphone_link_apple::hid::dispatch_physical_key_steps(&space);
+    }
+}
+
+/// Enters the saved numeric PIN using HID Keyboard digits first (model- and resolution-independent,
+/// works even when DisplayService blacks out or freezes the secure passcode layer). If the screen
+/// is still showing the Passcode keypad or blackout after ~480 ms and `allow_touch_fallback` is
+/// true, automatically falls back to tapping the keypad circles.
+fn dispatch_passcode_smart(
+    pin: &str,
+    cal_rows: Option<[f64; 4]>,
+    rot_deg: u16,
+    allow_touch_fallback: bool,
+    blank_secure_mode: bool,
+) -> (bool, &'static str) {
+    let digits: String = pin.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return (false, "empty");
+    }
+    let key_steps = iphone_link_apple::hid::generate_pin_keypress_steps(&digits);
+    let kb_ok = !key_steps.is_empty()
+        && iphone_link_apple::hid::dispatch_physical_key_steps(&key_steps);
+    iphone_link_apple::mirror::request_live_pli();
+    if !allow_touch_fallback {
+        return (kb_ok, "keyboard_only");
+    }
+    std::thread::sleep(Duration::from_millis(520));
+    iphone_link_apple::mirror::request_live_pli();
+    let still_passcode = if let Some((rgba, w, h)) = capture_live_rgba_for_ocr(480, 1040) {
+        if is_secure_passcode_blackout(&rgba, w, h) {
+            true
+        } else {
+            let lines = crate::ocr_engine::recognize_rgba_with_winrt_ocr(
+                &rgba,
+                w as usize,
+                h as usize,
+            );
+            if lines.is_empty() {
+                blank_secure_mode
+            } else {
+                let (phase, _, _) = classify_lock_screen_ocr(&lines, w as f64, h as f64);
+                phase == LockScreenPhase::PasscodeReady
+            }
+        }
+    } else {
+        false
+    };
+    if !kb_ok || still_passcode {
+        let touch_ok = dispatch_passcode_touch_keypad(&digits, cal_rows, rot_deg);
+        iphone_link_apple::mirror::request_live_pli();
+        return (touch_ok, if kb_ok { "kb_then_touch" } else { "touch" });
+    }
+    (true, "keyboard")
+}
+
+/// Arms passive Passcode watcher for up to 60 seconds after mirror reveal or `Alt+L`:
+/// whenever the user unlocks manually (swiping up on PC mirror OR physical iPhone) and Face ID
+/// falls back to the Passcode screen, detects `PasscodeReady` via in-process WinRT OCR (or iOS
+/// Secure-Window blackout) and enters the saved PIN cleanly.
+fn arm_passive_passcode_watcher(ui_weak: slint::Weak<MainWindow>, rot_deg: u16) {
+    let Some(pin) = server_v4::get_hydrated_unlock_pin() else {
+        AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+        return;
+    };
+    if pin.is_empty() {
+        AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+        return;
+    }
+    AUTO_PIN_ARMED.store(true, Ordering::SeqCst);
+    let my_gen = AUTO_PIN_WATCHER_GEN
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut saw_visible = false;
+        let mut black_streak = 0u32;
+        std::thread::sleep(Duration::from_millis(350));
+        while Instant::now() < deadline
+            && AUTO_PIN_ARMED.load(Ordering::Relaxed)
+            && AUTO_PIN_WATCHER_GEN.load(Ordering::Relaxed) == my_gen
+            && iphone_link_apple::hid::is_physical_hid_active()
+        {
+            if !AUTO_PIN_INFLIGHT.load(Ordering::Relaxed) {
+                if let Some((rgba, w, h)) = capture_live_rgba_for_ocr(480, 1040) {
+                    if is_secure_passcode_blackout(&rgba, w, h) {
+                        if saw_visible {
+                            black_streak += 1;
+                            if black_streak >= 2
+                                && !AUTO_PIN_INFLIGHT.swap(true, Ordering::SeqCst)
+                            {
+                                std::thread::sleep(Duration::from_millis(160));
+                                let (ok, method) =
+                                    dispatch_passcode_smart(&pin, None, rot_deg, true, false);
+                                AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+                                AUTO_PIN_INFLIGHT.store(false, Ordering::SeqCst);
+                                iphone_link_apple::diag_log::record(
+                                    "auto_pin",
+                                    &format!(
+                                        "filled mode=passive_blackout method={method} len={} ok={ok}",
+                                        pin.len()
+                                    ),
+                                );
+                                if ok {
+                                    show_mirror_toast(
+                                        ui_weak.clone(),
+                                        "Passcode filled".into(),
+                                        2000,
+                                    );
+                                }
+                                iphone_link_apple::mirror::request_live_pli();
+                                return;
+                            }
+                        }
+                    } else {
+                        saw_visible = true;
+                        black_streak = 0;
+                        let lines = crate::ocr_engine::recognize_rgba_with_winrt_ocr(
+                            &rgba,
+                            w as usize,
+                            h as usize,
+                        );
+                        if !lines.is_empty() {
+                            let (phase, cal_rows, _) =
+                                classify_lock_screen_ocr(&lines, w as f64, h as f64);
+                            if phase == LockScreenPhase::PasscodeReady
+                                && !AUTO_PIN_INFLIGHT.swap(true, Ordering::SeqCst)
+                            {
+                                std::thread::sleep(Duration::from_millis(120));
+                                let (ok, method) =
+                                    dispatch_passcode_smart(&pin, cal_rows, rot_deg, true, false);
+                                AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+                                AUTO_PIN_INFLIGHT.store(false, Ordering::SeqCst);
+                                iphone_link_apple::diag_log::record(
+                                    "auto_pin",
+                                    &format!(
+                                        "filled mode=passive_ocr method={method} calibrated={} len={} ok={ok}",
+                                        cal_rows.is_some(),
+                                        pin.len()
+                                    ),
+                                );
+                                if ok {
+                                    show_mirror_toast(
+                                        ui_weak.clone(),
+                                        "Passcode filled".into(),
+                                        2000,
+                                    );
+                                }
+                                iphone_link_apple::mirror::request_live_pli();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(320));
+        }
+        if AUTO_PIN_WATCHER_GEN.load(Ordering::Relaxed) == my_gen {
+            AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
+fn spawn_smart_passcode_autofill(
+    ui_weak: slint::Weak<MainWindow>,
+    rot_deg: u16,
+    forced_from_alt_u: bool,
+    from_home_bar: bool,
+    explicit_pin: Option<String>,
+) {
+    let effective_pin = explicit_pin
+        .map(|s| s.trim().chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .or_else(server_v4::get_hydrated_unlock_pin)
+        .unwrap_or_default();
+    if effective_pin.is_empty() {
+        AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+        iphone_link_apple::diag_log::record(
+            "auto_pin",
+            &format!("skip reason=no_saved_pin forced={forced_from_alt_u} home_bar={from_home_bar}"),
+        );
+        return;
+    }
+    if AUTO_PIN_INFLIGHT.swap(true, Ordering::SeqCst) {
+        iphone_link_apple::diag_log::record(
+            "auto_pin",
+            &format!("skip reason=inflight forced={forced_from_alt_u} home_bar={from_home_bar}"),
+        );
+        return;
+    }
+    let armed_at_start = AUTO_PIN_ARMED.load(Ordering::Relaxed);
+    iphone_link_apple::diag_log::record(
+        "auto_pin",
+        &format!(
+            "start forced={forced_from_alt_u} home_bar={from_home_bar} armed={armed_at_start} pin_len={}",
+            effective_pin.len()
+        ),
+    );
+    std::thread::spawn(move || {
+        struct InflightReset;
+        impl Drop for InflightReset {
+            fn drop(&mut self) {
+                AUTO_PIN_INFLIGHT.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = InflightReset;
+        let mut nudge_count = 0u32;
+        let mut unlocked_streak = 0u32;
+        let mut black_streak = 0u32;
+        let mut blank_after_lock_streak = 0u32;
+        let mut face_id_ticks = 0u32;
+        let mut saw_visible = false;
+        let mut saw_lock_or_faceid = forced_from_alt_u || armed_at_start;
+        let mut last_phase = LockScreenPhase::UnlockedOrOther;
+        let mut last_ocr_lines = 0usize;
+        let initial_small_frame = capture_live_rgba_for_ocr(120, 260);
+
+        std::thread::sleep(Duration::from_millis(if forced_from_alt_u { 260 } else { 180 }));
+
+        // Poll up to ~10-12 seconds so Face ID recognition (~1.5-4.5 s) NEVER times out before
+        // the Enter Passcode screen appears.
+        for attempt in 0..42u32 {
+            if !iphone_link_apple::hid::is_physical_hid_active() {
+                iphone_link_apple::diag_log::record(
+                    "auto_pin",
+                    &format!("exit reason=hid_inactive attempt={attempt}"),
+                );
+                return;
+            }
+            if let Some((rgba, w, h)) = capture_live_rgba_for_ocr(520, 1126) {
+                if is_secure_passcode_blackout(&rgba, w, h) {
+                    black_streak += 1;
+                    unlocked_streak = 0;
+                    blank_after_lock_streak = 0;
+                    let ready = if forced_from_alt_u {
+                        (saw_visible && black_streak >= 2) || black_streak >= 4
+                    } else {
+                        saw_visible && black_streak >= 2
+                    };
+                    if ready {
+                        std::thread::sleep(Duration::from_millis(160));
+                        let (ok, method) =
+                            dispatch_passcode_smart(&effective_pin, None, rot_deg, true, false);
+                        AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+                        iphone_link_apple::diag_log::record(
+                            "auto_pin",
+                            &format!(
+                                "filled mode=blackout method={method} forced={forced_from_alt_u} len={} ok={ok}",
+                                effective_pin.len()
+                            ),
+                        );
+                        if ok {
+                            show_mirror_toast(ui_weak.clone(), "Passcode filled".into(), 2000);
+                        }
+                        iphone_link_apple::mirror::request_live_pli();
+                        return;
+                    }
+                } else {
+                    saw_visible = true;
+                    black_streak = 0;
+                    let lines = crate::ocr_engine::recognize_rgba_with_winrt_ocr(
+                        &rgba,
+                        w as usize,
+                        h as usize,
+                    );
+                    last_ocr_lines = lines.len();
+                    let (phase, cal_rows, face_id_box) = if lines.is_empty() {
+                        (LockScreenPhase::UnlockedOrOther, None, None)
+                    } else {
+                        classify_lock_screen_ocr(&lines, w as f64, h as f64)
+                    };
+                    last_phase = phase;
+                    match phase {
+                        LockScreenPhase::PasscodeReady => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            let (ok, method) = dispatch_passcode_smart(
+                                &effective_pin,
+                                cal_rows,
+                                rot_deg,
+                                true,
+                                false,
+                            );
+                            AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+                            iphone_link_apple::diag_log::record(
+                                "auto_pin",
+                                &format!(
+                                    "filled mode=ocr method={method} calibrated={} len={} ok={ok}",
+                                    cal_rows.is_some(),
+                                    effective_pin.len()
+                                ),
+                            );
+                            if ok {
+                                show_mirror_toast(ui_weak.clone(), "Passcode filled".into(), 2000);
+                            }
+                            iphone_link_apple::mirror::request_live_pli();
+                            return;
+                        }
+                        LockScreenPhase::FaceIdScanning => {
+                            saw_lock_or_faceid = true;
+                            unlocked_streak = 0;
+                            blank_after_lock_streak = 0;
+                            face_id_ticks += 1;
+                            // Wait ~1s for Face ID to start cleanly, then tap "Face ID" or press Spacebar
+                            // ONLY (never Consumer Home, which resets/cancels Face ID back to Lock Screen).
+                            if (face_id_ticks == 4 || face_id_ticks == 10) && nudge_count < 2 {
+                                nudge_count += 1;
+                                nudge_face_id_to_passcode(face_id_box, rot_deg);
+                                iphone_link_apple::diag_log::record(
+                                    "auto_pin",
+                                    &format!(
+                                        "face_id_nudge_{nudge_count} tapped_box={}",
+                                        face_id_box.is_some()
+                                    ),
+                                );
+                            }
+                        }
+                        LockScreenPhase::LockScreenClock => {
+                            saw_lock_or_faceid = true;
+                            unlocked_streak = 0;
+                            blank_after_lock_streak = 0;
+                            // Still on Lock Screen clock without Face ID transitioning: swipe up once
+                            // (or press Spacebar if already nudged) without pressing Consumer Home.
+                            if forced_from_alt_u && (attempt == 3 || attempt == 9) && nudge_count < 2 {
+                                nudge_count += 1;
+                                if nudge_count == 1 {
+                                    let swipe = iphone_link_apple::hid::generate_lockscreen_swipe_steps();
+                                    let _ = iphone_link_apple::hid::dispatch_physical_touch_steps(&swipe);
+                                } else {
+                                    nudge_face_id_to_passcode(None, rot_deg);
+                                }
+                                iphone_link_apple::diag_log::record(
+                                    "auto_pin",
+                                    &format!("lockscreen_nudge_{nudge_count}"),
+                                );
+                            }
+                        }
+                        LockScreenPhase::UnlockedOrOther => {
+                            if lines.is_empty() && (saw_lock_or_faceid || from_home_bar) && attempt >= 4 {
+                                // iOS DisplayService often masks only the secure passcode layer,
+                                // leaving a blank blurred wallpaper with 0 OCR text after Lock/Face ID.
+                                blank_after_lock_streak += 1;
+                                unlocked_streak = 0;
+                                if blank_after_lock_streak >= 3 {
+                                    let (ok, method) = dispatch_passcode_smart(
+                                        &effective_pin,
+                                        None,
+                                        rot_deg,
+                                        true,
+                                        true,
+                                    );
+                                    AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+                                    iphone_link_apple::diag_log::record(
+                                        "auto_pin",
+                                        &format!(
+                                            "filled mode=blank_secure method={method} forced={forced_from_alt_u} len={} ok={ok}",
+                                            effective_pin.len()
+                                        ),
+                                    );
+                                    if ok {
+                                        show_mirror_toast(
+                                            ui_weak.clone(),
+                                            "Passcode filled".into(),
+                                            2000,
+                                        );
+                                    }
+                                    iphone_link_apple::mirror::request_live_pli();
+                                    return;
+                                }
+                            } else {
+                                blank_after_lock_streak = 0;
+                                unlocked_streak += 1;
+                                // Home-bar swipe on a Lock Screen can run Face ID for 2-4 s without
+                                // visible "Face ID" text before Enter Passcode appears. Wait ~4.5 s
+                                // passively (zero HID side effects) before concluding already unlocked.
+                                let bail_limit = if saw_lock_or_faceid {
+                                    22
+                                } else if from_home_bar {
+                                    18
+                                } else {
+                                    6
+                                };
+                                if !forced_from_alt_u && unlocked_streak >= bail_limit {
+                                    iphone_link_apple::diag_log::record(
+                                        "auto_pin",
+                                        &format!(
+                                            "exit reason=unlocked_streak attempt={attempt} home_bar={from_home_bar} saw_lock={saw_lock_or_faceid} ocr_lines={last_ocr_lines}"
+                                        ),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // Alt+U frozen-stream fallback: if DisplayService froze on the pre-passcode
+                    // Lock Screen / Face ID frame while the secure keypad is actually open on device,
+                    // wait until Face ID has completed (~3.8 s) and type PIN via HID keyboard only.
+                    if forced_from_alt_u && attempt == 15 {
+                        let frame_still_frozen = initial_small_frame.as_ref().is_some_and(|(b, bw, bh)| {
+                            capture_live_rgba_for_ocr(*bw, *bh)
+                                .map(|(a, aw, ah)| count_paste_diff_pixels(b, &a, aw, ah) < 40)
+                                .unwrap_or(false)
+                        });
+                        if frame_still_frozen {
+                            nudge_face_id_to_passcode(face_id_box, rot_deg);
+                            std::thread::sleep(Duration::from_millis(550));
+                            let (ok, method) =
+                                dispatch_passcode_smart(&effective_pin, None, rot_deg, false, false);
+                            AUTO_PIN_ARMED.store(false, Ordering::SeqCst);
+                            iphone_link_apple::diag_log::record(
+                                "auto_pin",
+                                &format!(
+                                    "filled mode=alt_u_frozen method={method} len={} ok={ok}",
+                                    effective_pin.len()
+                                ),
+                            );
+                            if ok {
+                                show_mirror_toast(ui_weak.clone(), "Passcode filled".into(), 2000);
+                            }
+                            iphone_link_apple::mirror::request_live_pli();
+                            return;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        iphone_link_apple::diag_log::record(
+            "auto_pin",
+            &format!(
+                "exit reason=timeout forced={forced_from_alt_u} home_bar={from_home_bar} last_phase={last_phase:?} ocr_lines={last_ocr_lines}"
+            ),
+        );
+    });
+}
+
+fn show_mirror_toast(uw: slint::Weak<MainWindow>, msg: String, duration_ms: u64) {
+    let my_gen = MIRROR_TOAST_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let uw_show = uw.clone();
+    let msg_show = msg.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(u) = uw_show.upgrade() {
+            u.set_mirror_toast_text(SharedString::from(msg_show.clone()));
+            u.set_clipboard_feedback(SharedString::from(msg_show));
+        }
+    });
+    if duration_ms > 0 {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(duration_ms));
+            if MIRROR_TOAST_GEN.load(Ordering::Relaxed) == my_gen {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = uw.upgrade() {
+                        if MIRROR_TOAST_GEN.load(Ordering::Relaxed) == my_gen {
+                            u.set_mirror_toast_text(SharedString::from(""));
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn is_image_drop_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "tif" | "tiff" | "bmp"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct NormOcrBox {
+    text_lower: String,
+    nx1: f64,
+    ny1: f64,
+    nx2: f64,
+    ny2: f64,
+}
+
+impl NormOcrBox {
+    fn cx(&self) -> f64 {
+        (self.nx1 + self.nx2) * 0.5
+    }
+    fn cy(&self) -> f64 {
+        (self.ny1 + self.ny2) * 0.5
+    }
+}
+
+fn capture_ocr_norm_boxes() -> Vec<NormOcrBox> {
+    let Some((rgba, w, h)) = capture_live_rgba_for_ocr(480, 1040) else {
+        return Vec::new();
+    };
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let wf = w as f64;
+    let hf = h as f64;
+    crate::ocr_engine::recognize_rgba_rects_with_winrt_ocr(&rgba, w as usize, h as usize)
+        .into_iter()
+        .map(|r| NormOcrBox {
+            text_lower: r.text.trim().to_ascii_lowercase(),
+            nx1: (r.min_x / wf).clamp(0.0, 1.0),
+            ny1: (r.min_y / hf).clamp(0.0, 1.0),
+            nx2: (r.max_x / wf).clamp(0.0, 1.0),
+            ny2: (r.max_y / hf).clamp(0.0, 1.0),
+        })
+        .collect()
+}
+
+fn dispatch_stage_tap(nx: f64, ny: f64, rot: u16) {
+    let (fx, fy) = crate::native_input::stage_norm_to_ios_hid(
+        nx.clamp(0.02, 0.98),
+        ny.clamp(0.02, 0.98),
+        u32::from(rot),
+    );
+    let steps = [
+        iphone_link_apple::hid::TouchStep {
+            contact: true,
+            x: fx,
+            y: fy,
+            sleep_ms: 28,
+        },
+        iphone_link_apple::hid::TouchStep {
+            contact: false,
+            x: fx,
+            y: fy,
+            sleep_ms: 0,
+        },
+    ];
+    let _ = iphone_link_apple::hid::dispatch_physical_touch_steps(&steps);
+}
+
+fn dispatch_stage_swipe(x1: f64, y1: f64, x2: f64, y2: f64, rot: u16) {
+    let mut steps = Vec::with_capacity(10);
+    for i in 0..=8u32 {
+        let t = (i as f64) / 8.0;
+        let ease = t * t * (3.0 - 2.0 * t);
+        let nx = x1 + (x2 - x1) * ease;
+        let ny = y1 + (y2 - y1) * ease;
+        let (fx, fy) = crate::native_input::stage_norm_to_ios_hid(nx, ny, u32::from(rot));
+        steps.push(iphone_link_apple::hid::TouchStep {
+            contact: true,
+            x: fx,
+            y: fy,
+            sleep_ms: 14,
+        });
+    }
+    let (ex, ey) = crate::native_input::stage_norm_to_ios_hid(x2, y2, u32::from(rot));
+    steps.push(iphone_link_apple::hid::TouchStep {
+        contact: false,
+        x: ex,
+        y: ey,
+        sleep_ms: 0,
+    });
+    let _ = iphone_link_apple::hid::dispatch_physical_touch_steps(&steps);
+}
+
+fn is_ios_document_picker_open(boxes: &[NormOcrBox]) -> bool {
+    let mut has_on_my_iphone = false;
+    let mut has_recents = false;
+    let mut has_shared = false;
+    let mut has_browse = false;
+    let mut has_search = false;
+    let mut has_other_anchor = false;
+    for b in boxes {
+        let t = b.text_lower.as_str();
+        if t.contains("on my iphone") || t.contains("di iphone saya") {
+            has_on_my_iphone = true;
+        }
+        if t == "recents" || t == "terbaru" {
+            has_recents = true;
+        }
+        if t == "shared" || t == "dibagikan" {
+            has_shared = true;
+        }
+        if t == "browse" || t == "telusuri" {
+            has_browse = true;
+        }
+        if t == "search" || t == "cari" {
+            has_search = true;
+        }
+        if t == "cancel"
+            || t == "batal"
+            || t == "locations"
+            || t == "lokasi"
+            || t == "select all"
+            || t == "deselect all"
+            || t == "pilih semua"
+            || t.contains("icloud")
+        {
+            has_other_anchor = true;
+        }
+    }
+    let hits = usize::from(has_recents)
+        + usize::from(has_shared)
+        + usize::from(has_browse)
+        + usize::from(has_search)
+        + usize::from(has_other_anchor);
+    has_on_my_iphone || hits >= 2
+}
+
+fn normalize_filename_match_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn line_matches_uploaded_file(line_lower: &str, filename: &str) -> bool {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let line_key = normalize_filename_match_key(line_lower);
+    let stem_key = normalize_filename_match_key(stem);
+    if stem_key.is_empty() || line_key.len() < 3 {
+        return false;
+    }
+    if stem_key.len() >= 4 && line_key.contains(&stem_key) {
+        return true;
+    }
+    if stem_key.len() >= 8 && line_key.contains(&stem_key[..8]) {
+        return true;
+    }
+    if stem_key.len() >= 6
+        && line_key.contains(&stem_key[..6])
+        && (!ext.is_empty() && line_lower.contains(&ext)
+            || line_lower.contains("...")
+            || line_lower.contains('…'))
+    {
+        return true;
+    }
+    false
+}
+
+struct PendingPickerItem {
+    filename: String,
+    folder_name: String,
+    rot: u16,
+    enqueued_at: Instant,
+}
+
+static PENDING_PICKER_QUEUE: OnceLock<Mutex<std::collections::VecDeque<PendingPickerItem>>> =
+    OnceLock::new();
+static PENDING_PICKER_WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn arm_passive_document_picker_watcher(
+    uw: slint::Weak<MainWindow>,
+    filename: String,
+    folder_name: String,
+    rot: u16,
+) {
+    let q = PENDING_PICKER_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut guard) = q.lock() {
+        // Keep queue bounded and drop stale entries older than 45 s
+        let now = Instant::now();
+        guard.retain(|it| now.saturating_duration_since(it.enqueued_at) < Duration::from_secs(45));
+        while guard.len() >= 16 {
+            guard.pop_front();
+        }
+        guard.push_back(PendingPickerItem {
+            filename,
+            folder_name,
+            rot,
+            enqueued_at: now,
+        });
+    }
+    if PENDING_PICKER_WATCHER_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        struct WatcherReset;
+        impl Drop for WatcherReset {
+            fn drop(&mut self) {
+                PENDING_PICKER_WATCHER_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = WatcherReset;
+        let q = PENDING_PICKER_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
+        while iphone_link_apple::hid::is_physical_hid_active() {
+            let next_peek = if let Ok(mut guard) = q.lock() {
+                let now = Instant::now();
+                guard.retain(|it| {
+                    now.saturating_duration_since(it.enqueued_at) < Duration::from_secs(45)
+                });
+                guard.front().map(|it| (it.filename.clone(), it.folder_name.clone(), it.rot))
+            } else {
+                None
+            };
+            let Some((filename, folder_name, rot)) = next_peek else {
+                break;
+            };
+            let boxes = capture_ocr_norm_boxes();
+            if is_ios_document_picker_open(&boxes) {
+                iphone_link_apple::diag_log::record(
+                    "file_xfer",
+                    &format!("passive_picker_detected folder={folder_name} file={filename}"),
+                );
+                let ok = select_file_in_ios_document_picker(&filename, &folder_name, rot);
+                iphone_link_apple::diag_log::record(
+                    "file_xfer",
+                    &format!("passive_picker_autoselect ok={ok} folder={folder_name}"),
+                );
+                let remaining = if let Ok(mut guard) = q.lock() {
+                    let _ = guard.pop_front();
+                    guard.len()
+                } else {
+                    0
+                };
+                if ok {
+                    let msg = if remaining > 0 {
+                        format!("Attached {filename} ({remaining} left)")
+                    } else {
+                        format!("Attached {filename}")
+                    };
+                    show_mirror_toast(uw.clone(), msg, 1800);
+                }
+                // Wait briefly for the picker sheet to dismiss before checking for the next queued item
+                std::thread::sleep(Duration::from_millis(900));
+            } else {
+                std::thread::sleep(Duration::from_millis(320));
+            }
+        }
+    });
+}
+
+fn select_file_in_ios_document_picker(filename: &str, folder_name: &str, rot: u16) -> bool {
+    let folder_key = normalize_filename_match_key(folder_name);
+    let mut browse_taps = 0u8;
+    let mut back_taps = 0u8;
+    let mut folder_scrolls = 0u8;
+
+    for step in 0..10u8 {
+        let boxes = capture_ocr_norm_boxes();
+        if boxes.is_empty() {
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        }
+
+        // Priority 1: Uploaded file is directly visible in the file list/grid!
+        if let Some(file_box) = boxes
+            .iter()
+            .find(|b| b.cy() > 0.15 && b.cy() < 0.88 && line_matches_uploaded_file(&b.text_lower, filename))
+        {
+            iphone_link_apple::diag_log::record("file_xfer", &format!("picker_hit_file step={step}"));
+            dispatch_stage_tap(file_box.cx(), file_box.cy(), rot);
+            std::thread::sleep(Duration::from_millis(550));
+            let after = capture_ocr_norm_boxes();
+            // Always check top-right Open/Buka/Add/Done FIRST (in iOS 27 multi-select mode,
+            // selecting a file replaces the bottom Browse bar with Select All/Deselect All
+            // and enables the blue "Open" button at top-right).
+            if let Some(open_btn) = after.iter().find(|b| {
+                b.nx1 > 0.66
+                    && b.ny2 < 0.16
+                    && (b.text_lower == "open"
+                        || b.text_lower == "buka"
+                        || b.text_lower == "add"
+                        || b.text_lower == "tambah"
+                        || b.text_lower == "done"
+                        || b.text_lower == "selesai")
+            }) {
+                iphone_link_apple::diag_log::record("file_xfer", "picker_tap_open");
+                dispatch_stage_tap(open_btn.cx(), open_btn.cy(), rot);
+                std::thread::sleep(Duration::from_millis(450));
+            } else if is_ios_document_picker_open(&after) {
+                iphone_link_apple::diag_log::record("file_xfer", "picker_tap_confirm_icon");
+                dispatch_stage_tap(0.895, 0.100, rot);
+                std::thread::sleep(Duration::from_millis(450));
+            }
+            return true;
+        }
+
+        // Priority 2: Target app folder (e.g. Alfagift / Chrome / Pages) is visible in the list!
+        let in_target_header = boxes.iter().any(|b| {
+            b.ny2 < 0.17
+                && !folder_key.is_empty()
+                && normalize_filename_match_key(&b.text_lower).contains(&folder_key)
+        });
+        if !in_target_header && !folder_key.is_empty() {
+            if let Some(folder_box) = boxes.iter().find(|b| {
+                b.cy() > 0.15
+                    && b.cy() < 0.88
+                    && b.text_lower.len() <= folder_name.len() + 12
+                    && normalize_filename_match_key(&b.text_lower).contains(&folder_key)
+            }) {
+                iphone_link_apple::diag_log::record("file_xfer", &format!("picker_tap_folder step={step}"));
+                dispatch_stage_tap(folder_box.cx(), folder_box.cy(), rot);
+                std::thread::sleep(Duration::from_millis(680));
+                continue;
+            }
+        }
+
+        // Priority 3: "On My iPhone" / "Di iPhone Saya" is visible in Browse/Locations!
+        if let Some(local_box) = boxes.iter().find(|b| {
+            b.cy() > 0.15
+                && b.cy() < 0.88
+                && (b.text_lower.contains("on my iphone") || b.text_lower.contains("di iphone saya"))
+        }) {
+            iphone_link_apple::diag_log::record("file_xfer", &format!("picker_tap_local step={step}"));
+            dispatch_stage_tap(local_box.cx(), local_box.cy(), rot);
+            std::thread::sleep(Duration::from_millis(650));
+            continue;
+        }
+
+        // Priority 4: Already inside target folder -> scroll down to reveal file below fold
+        if in_target_header && folder_scrolls < 2 {
+            folder_scrolls += 1;
+            iphone_link_apple::diag_log::record("file_xfer", &format!("picker_scroll_folder step={step}"));
+            dispatch_stage_swipe(0.50, 0.72, 0.50, 0.28, rot);
+            std::thread::sleep(Duration::from_millis(450));
+            continue;
+        }
+
+        // Priority 5: Navigate to Browse/Locations (iOS 27 Liquid Glass bottom pill + top-left '<' arrow)
+        if browse_taps < 2 {
+            if let Some(browse_tab) = boxes.iter().find(|b| {
+                b.cy() > 0.85 && (b.text_lower == "browse" || b.text_lower == "telusuri")
+            }) {
+                browse_taps += 1;
+                iphone_link_apple::diag_log::record("file_xfer", &format!("picker_tap_browse step={step} n={browse_taps}"));
+                dispatch_stage_tap(browse_tab.cx(), browse_tab.cy(), rot);
+                std::thread::sleep(Duration::from_millis(520));
+                continue;
+            }
+            // If bottom glass pill is visible ("Recents"/"Shared") even when blue "Browse" text wasn't OCR'd:
+            let has_bottom_pill = boxes.iter().any(|b| {
+                b.cy() > 0.85
+                    && (b.text_lower == "recents"
+                        || b.text_lower == "terbaru"
+                        || b.text_lower == "shared"
+                        || b.text_lower == "dibagikan")
+            });
+            if has_bottom_pill {
+                browse_taps += 1;
+                iphone_link_apple::diag_log::record("file_xfer", &format!("picker_tap_browse_pill step={step} n={browse_taps}"));
+                dispatch_stage_tap(0.70, 0.935, rot);
+                std::thread::sleep(Duration::from_millis(520));
+                continue;
+            }
+        }
+        if back_taps < 3 {
+            back_taps += 1;
+            if let Some(back_btn) = boxes.iter().find(|b| {
+                b.nx1 < 0.34
+                    && b.ny2 < 0.16
+                    && (b.text_lower.contains("browse")
+                        || b.text_lower.contains("telusuri")
+                        || b.text_lower.contains("locations")
+                        || b.text_lower.contains("lokasi")
+                        || b.text_lower.contains("on my iphone")
+                        || b.text_lower.contains("di iphone saya"))
+            }) {
+                iphone_link_apple::diag_log::record("file_xfer", &format!("picker_tap_back step={step}"));
+                dispatch_stage_tap(back_btn.cx(), back_btn.cy(), rot);
+            } else {
+                // iOS 27 Liquid Glass top-left '<' chevron button
+                iphone_link_apple::diag_log::record("file_xfer", &format!("picker_tap_chevron step={step} n={back_taps}"));
+                dispatch_stage_tap(0.10, 0.098, rot);
+            }
+            std::thread::sleep(Duration::from_millis(520));
+            continue;
+        }
+
+        if !is_ios_document_picker_open(&boxes) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(320));
+    }
+    false
+}
+
+fn count_paste_diff_pixels(before: &[u8], after: &[u8], w: u32, h: u32) -> u32 {
+    if before.len() != after.len() || w == 0 || h == 0 {
+        return 0;
+    }
+    let y_start = ((h as f64) * 0.06).round() as u32;
+    let y_end = ((h as f64) * 0.96).round() as u32;
+    let mut changed = 0u32;
+    for y in y_start..y_end.min(h) {
+        let row = (y * w) as usize;
+        for x in 0..w as usize {
+            let i = (row + x) * 4;
+            if i + 2 >= before.len() {
+                break;
+            }
+            let dr = before[i].abs_diff(after[i]);
+            let dg = before[i + 1].abs_diff(after[i + 1]);
+            let db = before[i + 2].abs_diff(after[i + 2]);
+            if dr.max(dg).max(db) >= 24 {
+                changed = changed.saturating_add(1);
+            }
+        }
+    }
+    changed
+}
+
+fn infer_apple_utis_for_path(path: &Path) -> &'static [&'static str] {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    // Never include `public.utf8-plain-text` for structured/data/code files (.csv, .json, .py, .ipynb, etc.)
+    // because iOS UITextView prefers plain-text over file attachments and dumps raw contents into the text box.
+    match ext.as_str() {
+        "png" => &["public.png"],
+        "jpg" | "jpeg" => &["public.jpeg"],
+        "gif" => &["com.compuserve.gif"],
+        "webp" => &["org.webmproject.webp"],
+        "heic" | "heif" => &["public.heic"],
+        "tif" | "tiff" => &["public.tiff"],
+        "bmp" => &["com.microsoft.bmp"],
+        "svg" => &["public.svg-image"],
+        "pdf" => &["com.adobe.pdf"],
+        "rtf" => &["public.rtf"],
+        "doc" => &["com.microsoft.word.doc", "public.data"],
+        "docx" => &["org.openxmlformats.wordprocessingml.document", "public.data"],
+        "xls" => &["com.microsoft.excel.xls", "public.data"],
+        "xlsx" => &["org.openxmlformats.spreadsheetml.sheet", "public.data"],
+        "ppt" => &["com.microsoft.powerpoint.ppt", "public.data"],
+        "pptx" => &["org.openxmlformats.presentationml.presentation", "public.data"],
+        "pages" => &["com.apple.iwork.pages.sffpages", "public.data"],
+        "numbers" => &["com.apple.iwork.numbers.sffnumbers", "public.data"],
+        "key" => &["com.apple.iwork.keynote.sffkey", "public.data"],
+        "mp4" | "m4v" => &["public.mpeg-4", "public.data"],
+        "mov" => &["com.apple.quicktime-movie", "public.data"],
+        "mp3" => &["public.mp3", "public.data"],
+        "m4a" => &["public.mpeg-4-audio", "public.data"],
+        "aac" => &["public.aac-audio", "public.data"],
+        "wav" => &["com.microsoft.waveform-audio", "public.data"],
+        "zip" => &["public.zip-archive", "public.data"],
+        "ipynb" => &["public.json", "public.data"],
+        "json" => &["public.json", "public.data"],
+        "csv" => &["public.comma-separated-values-text", "public.data"],
+        "py" => &["public.python-script", "public.source-code", "public.data"],
+        "xml" => &["public.xml", "public.data"],
+        "html" | "htm" => &["public.html", "public.data"],
+        "md" => &["net.daringfireball.markdown", "public.data"],
+        "txt" | "log" | "yaml" | "yml" | "css" | "js" | "ts" | "rs" | "toml" | "ini" | "sql" => {
+            &["public.source-code", "public.data"]
+        }
+        _ => &["public.data"],
+    }
+}
+
+fn is_allow_paste_dialog_visible() -> bool {
+    let Some((rgba, w, h)) = capture_live_rgba_for_ocr(420, 910) else {
+        return false;
+    };
+    let lines = crate::ocr_engine::recognize_rgba_with_winrt_ocr(&rgba, w as usize, h as usize);
+    let mut joined = String::new();
+    for ln in &lines {
+        joined.push_str(&ln.text.to_ascii_lowercase());
+        joined.push(' ');
+    }
+    joined.contains("allow paste")
+        || joined.contains("would like to paste")
+        || joined.contains("don't allow")
+        || joined.contains("izinkan menempel")
+        || joined.contains("ingin menempel")
+        || joined.contains("jangan izinkan")
+}
+
+fn push_file_to_iphone_pasteboard(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("path is not a file".into());
+    }
+    if meta.len() as usize > MAX_PASTEBOARD_FILE_BYTES {
+        return Err("file exceeds 25 MB pasteboard limit".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read failed: {e}"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let utis = infer_apple_utis_for_path(path);
+    iphone_link_apple::physical_stream::set_iphone_pasteboard_named_item(utis, &bytes, Some(&name))?;
+    Ok(name)
+}
+
+fn sync_pc_clipboard_to_iphone() -> Result<&'static str, String> {
+    if !iphone_link_apple::physical_stream::is_physical_pasteboard_active() {
+        return Err("pasteboard inactive".into());
+    }
+    if let Some(files) = crate::ocr_engine::read_win32_clipboard_files() {
+        for f in files {
+            if f.is_file() {
+                push_file_to_iphone_pasteboard(&f)?;
+                return Ok("file");
+            }
+        }
+    }
+    if let Some(png_bytes) = crate::ocr_engine::read_win32_clipboard_image_png() {
+        iphone_link_apple::physical_stream::set_iphone_pasteboard_item("public.png", &png_bytes)?;
+        return Ok("image");
+    }
+    if let Some(text) = crate::ocr_engine::read_win32_clipboard() {
+        if !text.is_empty() {
+            iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&text)?;
+            return Ok("text");
+        }
+    }
+    Err("clipboard empty".into())
+}
+
+fn send_ios_cmd_v() -> bool {
+    if let Some(steps) = iphone_link_apple::hid::generate_ios_shortcut_steps("paste") {
+        iphone_link_apple::hid::dispatch_physical_key_steps(&steps)
+    } else {
+        false
+    }
+}
+
+fn enqueue_unicode_paste(ch: char) {
+    static UNICODE_BUF: OnceLock<Mutex<(String, u64)>> = OnceLock::new();
+    let store = UNICODE_BUF.get_or_init(|| Mutex::new((String::new(), 0)));
+    let my_gen = {
+        let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.push(ch);
+        g.1 = g.1.wrapping_add(1);
+        g.1
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(35));
+        let chunk = {
+            let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
+            if g.1 != my_gen || g.0.is_empty() {
+                return;
+            }
+            std::mem::take(&mut g.0)
+        };
+        if iphone_link_apple::physical_stream::is_physical_pasteboard_active()
+            && iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&chunk).is_ok()
+        {
+            iphone_link_apple::diag_log::record(
+                "pasteboard",
+                &format!("unicode_char_paste len={}", chunk.len()),
+            );
+            std::thread::sleep(Duration::from_millis(65));
+            let _ = send_ios_cmd_v();
         }
     });
 }
@@ -3987,6 +5646,7 @@ pub fn run_native_ui(
         init_crops.3.max(0) as u32,
     );
     comp_pipeline.attach_input_router(input_router.clone());
+    set_active_video_view_weak(comp_pipeline.weak_view());
 
     let pipeline: Rc<RefCell<Option<LiveVideoPipeline>>> = Rc::new(RefCell::new(Some(comp_pipeline)));
     let parent_hwnd_cell = Rc::new(Cell::new(0isize));
@@ -4158,22 +5818,113 @@ pub fn run_native_ui(
     );
     let (wx0, wy0, wphys0, hphys0) = compute_centered_window_rect(lw0, lh0, init_scale, init_wa);
 
+    #[derive(Default)]
+    struct HomeBarGestureState {
+        down_in_home_bar: bool,
+        down_x: i32,
+        down_y: i32,
+        down_hid: (u16, u16),
+        last_sent_hid: (u16, u16),
+        drag_active: bool,
+        home_bar_gen: u64,
+        down_at: Option<Instant>,
+        max_upward_px: i32,
+        buffered_down_hid: Option<(u16, u16)>,
+        buffered_edge_hid: Option<(u16, u16)>,
+        home_fired: bool,
+        last_tap_at: Option<Instant>,
+        last_tap_x: i32,
+        last_tap_y: i32,
+    }
+    #[derive(Default)]
+    struct RightHoldState {
+        active: bool,
+        button_down: bool,
+        gen: u64,
+        down_at: Option<Instant>,
+        down_x: i32,
+        down_y: i32,
+        drag_active: bool,
+        hid: (u16, u16),
+        last_wheel_at: Option<Instant>,
+        last_left_up_at: Option<Instant>,
+    }
+    let home_bar_state = Arc::new(Mutex::new(HomeBarGestureState::default()));
+    let right_hold_state = Arc::new(Mutex::new(RightHoldState::default()));
+
     let hooks = DcompHostHooks {
         is_fullscreen: {
             let sub_c = subclass_state.clone();
             Box::new(move || sub_c.is_fullscreen.load(Ordering::Relaxed))
         },
+        is_chromeless_mirror: Box::new(|| LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed)),
+        get_aspect_lock: {
+            let ui_a_w = ui.as_weak();
+            let dims_a = live_video_dims.clone();
+            let rot_a = hooks_rot_deg.clone();
+            let hwnd_a = parent_hwnd_cell.clone();
+            Box::new(move || {
+                let u = ui_a_w.upgrade()?;
+                if !u.get_video_layer_active() || u.get_is_fullscreen() {
+                    return None;
+                }
+                let (vw, vh) = dims_a.lock().map(|g| *g).unwrap_or((0, 0));
+                let rot = rot_a.load(Ordering::Relaxed);
+                let is_land = u.get_is_landscape();
+                let prof = u.get_device_profile().to_string();
+                let aspect = compute_phone_aspect_ratio(
+                    vw,
+                    vh,
+                    rot,
+                    is_land,
+                    mirror::is_airplay_active(),
+                    &prof,
+                );
+                let scale = query_hwnd_scale(hwnd_a.get());
+                let extra_w = 0;
+                let min_w = (220.0 * scale).round() as i32;
+                Some((aspect, extra_w, min_w))
+            })
+        },
+        on_hover_change: {
+            let cap_h = pointer_captured_hook.clone();
+            let hwnd_h = parent_hwnd_cell.clone();
+            Box::new(move |inside, _cx, cy| {
+                if !LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed) {
+                    return;
+                }
+                if cap_h.load(Ordering::Relaxed) {
+                    return;
+                }
+                let scale = query_hwnd_scale(hwnd_h.get());
+                let trigger_y = (28.0 * scale).round() as i32;
+                if inside && cy >= 0 && cy <= trigger_y {
+                    LIVE_TOP_BAR_HOVERED.store(true, Ordering::SeqCst);
+                    set_hover_bar_visible(true);
+                }
+            })
+        },
         on_nchittest: {
             let sub_c = subclass_state.clone();
             Box::new(move |cx, cy, cw, _ch, scale| {
-                compute_top_bar_nchittest(
-                    cx,
-                    cy,
-                    cw,
-                    scale,
-                    sub_c.is_fullscreen.load(Ordering::Relaxed),
-                    sub_c.is_streaming_or_starting.load(Ordering::Relaxed),
-                )
+                if LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed)
+                    || sub_c.is_fullscreen.load(Ordering::Relaxed)
+                {
+                    return HTCLIENT;
+                }
+                let s = if scale.is_finite() && scale > 0.25 { scale } else { 1.0 };
+                let top_bar_px = (NATIVE_TOP_BAR_HEIGHT * s).round() as i32;
+                if cy < 0 || cy >= top_bar_px {
+                    return HTCLIENT;
+                }
+                // Leading macOS traffic lights (x < 76) and trailing icons (x >= cw - 76) stay clickable
+                let left_guard = (76.0 * s).round() as i32;
+                let right_guard = (76.0 * s).round() as i32;
+                if cx >= left_guard && cx < cw.saturating_sub(right_guard) {
+                    HTCAPTION
+                } else {
+                    HTCLIENT
+                }
             })
         },
         on_pointer_event: {
@@ -4185,7 +5936,67 @@ pub fn run_native_ui(
             let crop_c = live_manual_crop.clone();
             let cap_c = pointer_captured_hook.clone();
             let router_c = input_router.clone();
+            let hb_c = home_bar_state.clone();
+            let rh_c = right_hold_state.clone();
+            let ui_p_w = ui.as_weak();
+            let st_hb = state.clone();
+            let wd_hb = web_dir.to_path_buf();
+            let hwnd_p = parent_hwnd_cell.clone();
             Box::new(move |msg, cx, cy| {
+                const RIGHT_HOLD_MIN_MS: u64 = 620;
+                const RIGHT_HOLD_DRAG_READY_MS: u64 = 480;
+                const POST_SCROLL_RIGHT_GUARD_MS: u64 = 140;
+                const HOME_BAR_HOLD_RELEASE_MS: u64 = 380;
+
+                // WM_CAPTURECHANGED (0x0215) / WM_CANCELMODE (0x001F): force-lift any active
+                // left or right touch contact so Alt-Tab, popups, or focus loss never leave a
+                // finger stuck down on iOS.
+                if msg == 0x0215 || msg == 0x001F {
+                    let mut lifted_any = false;
+                    if cap_c.swap(false, Ordering::SeqCst) {
+                        let stuck_hid = if let Ok(mut hb) = hb_c.lock() {
+                            hb.home_bar_gen = hb.home_bar_gen.wrapping_add(1);
+                            let was_buffered = hb.down_in_home_bar;
+                            let was_fired = hb.home_fired;
+                            hb.down_in_home_bar = false;
+                            hb.home_fired = false;
+                            hb.buffered_down_hid = None;
+                            hb.buffered_edge_hid = None;
+                            hb.drag_active = false;
+                            if !was_buffered && !was_fired {
+                                Some(hb.last_sent_hid)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((lx, ly)) = stuck_hid {
+                            router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: lx, hid_y: ly });
+                            lifted_any = true;
+                        }
+                    }
+                    let stuck_rh = if let Ok(mut rh) = rh_c.lock() {
+                        if rh.active {
+                            rh.active = false;
+                            rh.button_down = false;
+                            rh.drag_active = false;
+                            rh.gen = rh.gen.wrapping_add(1);
+                            Some(rh.hid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((rx, ry)) = stuck_rh {
+                        router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: rx, hid_y: ry });
+                        lifted_any = true;
+                    }
+                    router_c.cancel_active_touch();
+                    return lifted_any;
+                }
+
                 let is_up = msg == 0x0202; // WM_LBUTTONUP
                 let was_captured = cap_c.load(Ordering::Relaxed);
                 if sub_c.pin_editing.load(Ordering::Relaxed) || !v_act.load(Ordering::Relaxed) {
@@ -4194,6 +6005,9 @@ pub fn run_native_ui(
                     }
                     return false;
                 }
+                let scale = query_hwnd_scale(hwnd_p.get());
+                let drag_slop_px = (4.0 * scale).round().max(4.0) as i32;
+                let drag_slop_sq = drag_slop_px * drag_slop_px;
                 let rect = rect_c.lock().map(|g| *g).unwrap_or_default();
                 let rot = rot_c.load(Ordering::Relaxed);
                 let active_dims = dims_c.lock().map(|g| *g).unwrap_or((0, 0));
@@ -4207,16 +6021,325 @@ pub fn run_native_ui(
                     crop,
                 );
 
+                // Two-finger click / right-click -> iOS long press + optional drag once hold registers.
+                // Guarded against accidental right-click right after 2-finger scroll.
+                if msg == 0x0204 {
+                    if was_captured {
+                        return true;
+                    }
+                    let Some((hid_x, hid_y)) = hit else {
+                        return false;
+                    };
+                    let mut prev_hold_hid: Option<(u16, u16)> = None;
+                    let allow = if let Ok(mut rh) = rh_c.lock() {
+                        let recent_scroll = rh.last_wheel_at.is_some_and(|t| {
+                            t.elapsed() < Duration::from_millis(POST_SCROLL_RIGHT_GUARD_MS)
+                        });
+                        if recent_scroll {
+                            false
+                        } else {
+                            if rh.active {
+                                prev_hold_hid = Some(rh.hid);
+                            }
+                            rh.active = true;
+                            rh.button_down = true;
+                            rh.gen = rh.gen.wrapping_add(1);
+                            rh.down_at = Some(Instant::now());
+                            rh.down_x = cx;
+                            rh.down_y = cy;
+                            rh.drag_active = false;
+                            rh.hid = (hid_x, hid_y);
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if !allow {
+                        return true;
+                    }
+                    if let Some((px, py)) = prev_hold_hid {
+                        router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: px, hid_y: py });
+                    }
+                    router_c.handle_pointer_event(StagePointerEvent::Down { hid_x, hid_y });
+                    return true;
+                }
+                if msg == 0x0205 {
+                    let release_plan = if let Ok(mut rh) = rh_c.lock() {
+                        rh.button_down = false;
+                        if !rh.active {
+                            None
+                        } else {
+                            let elapsed_ms = rh
+                                .down_at
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(RIGHT_HOLD_MIN_MS);
+                            let was_drag = rh.drag_active;
+                            let hid = if was_drag {
+                                let clamped_x = cx.clamp(rect.x, rect.x + (rect.width as i32).saturating_sub(1));
+                                let clamped_y = cy.clamp(rect.y, rect.y + (rect.height as i32).saturating_sub(1));
+                                map_client_px_to_ios_hid_from_rect_with_crop(
+                                    clamped_x,
+                                    clamped_y,
+                                    rect,
+                                    rot,
+                                    active_dims,
+                                    crop,
+                                )
+                                .unwrap_or(rh.hid)
+                            } else {
+                                rh.hid
+                            };
+                            let gen = rh.gen;
+                            if was_drag || elapsed_ms >= RIGHT_HOLD_MIN_MS {
+                                rh.active = false;
+                                rh.drag_active = false;
+                                rh.gen = rh.gen.wrapping_add(1);
+                                Some((0u64, gen, hid))
+                            } else {
+                                Some((RIGHT_HOLD_MIN_MS - elapsed_ms, gen, hid))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((wait_ms, gen, (hx, hy))) = release_plan {
+                        if wait_ms == 0 {
+                            router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: hx, hid_y: hy });
+                        } else {
+                            let rh_bg = rh_c.clone();
+                            let r_bg = router_c.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(wait_ms));
+                                let should_up = if let Ok(mut rh) = rh_bg.lock() {
+                                    if rh.active && rh.gen == gen {
+                                        rh.active = false;
+                                        rh.drag_active = false;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if should_up {
+                                    r_bg.handle_pointer_event(StagePointerEvent::Up { hid_x: hx, hid_y: hy });
+                                }
+                            });
+                        }
+                        return true;
+                    }
+                    return hit.is_some();
+                }
+
                 if msg == 0x0201 {
+                    // Cancel any in-flight two-finger right-hold before left-click starts
+                    let cancel_rh = if let Ok(mut rh) = rh_c.lock() {
+                        if rh.active {
+                            rh.active = false;
+                            rh.button_down = false;
+                            rh.drag_active = false;
+                            rh.gen = rh.gen.wrapping_add(1);
+                            Some(rh.hid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((px, py)) = cancel_rh {
+                        router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: px, hid_y: py });
+                    }
                     // WM_LBUTTONDOWN: only start HID touch inside active iPhone screen (blur wings go to Slint)
                     if let Some((hid_x, hid_y)) = hit {
+                        let rw = (rect.width as i32).max(1) as f64;
+                        let rh = (rect.height as i32).max(1) as f64;
+                        let nx = ((cx - rect.x) as f64) / rw;
+                        let ny = ((cy - rect.y) as f64) / rh;
+                        let in_home_bar = ny >= 0.915 && (0.10..=0.90).contains(&nx);
+                        let edge_hid = if in_home_bar {
+                            Some(crate::native_input::stage_norm_to_ios_hid(
+                                nx.clamp(0.0, 1.0),
+                                1.0,
+                                u32::from(rot),
+                            ))
+                        } else {
+                            None
+                        };
+                        let hb_gen = if let Ok(mut hb) = hb_c.lock() {
+                            hb.home_bar_gen = hb.home_bar_gen.wrapping_add(1);
+                            hb.down_in_home_bar = in_home_bar;
+                            hb.down_x = cx;
+                            hb.down_y = cy;
+                            hb.down_hid = (hid_x, hid_y);
+                            hb.last_sent_hid = (hid_x, hid_y);
+                            hb.drag_active = false;
+                            hb.down_at = Some(Instant::now());
+                            hb.max_upward_px = 0;
+                            hb.buffered_down_hid = if in_home_bar { Some((hid_x, hid_y)) } else { None };
+                            hb.buffered_edge_hid = edge_hid;
+                            hb.home_fired = false;
+                            hb.home_bar_gen
+                        } else {
+                            0
+                        };
                         cap_c.store(true, Ordering::SeqCst);
-                        router_c.handle_pointer_event(StagePointerEvent::Down { hid_x, hid_y });
+                        // Hold bottom home-bar touch locally briefly until we know whether it is a
+                        // Home swipe-up, horizontal app-switch swipe, quick tap, or sustained hold/drag.
+                        if !in_home_bar {
+                            router_c.handle_pointer_event(StagePointerEvent::Down { hid_x, hid_y });
+                        } else {
+                            let hb_bg = hb_c.clone();
+                            let cap_bg = cap_c.clone();
+                            let r_bg = router_c.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(HOME_BAR_HOLD_RELEASE_MS));
+                                if !cap_bg.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let flush_hid = if let Ok(mut hb) = hb_bg.lock() {
+                                    if hb.down_in_home_bar && hb.home_bar_gen == hb_gen && !hb.home_fired {
+                                        hb.down_in_home_bar = false;
+                                        hb.buffered_edge_hid = None;
+                                        let h = hb.buffered_down_hid.take();
+                                        if let Some(pt) = h {
+                                            hb.last_sent_hid = pt;
+                                        }
+                                        h
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((bx, by)) = flush_hid {
+                                    r_bg.handle_pointer_event(StagePointerEvent::Down { hid_x: bx, hid_y: by });
+                                }
+                            });
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                if msg == 0x0200 && !was_captured {
+                    // Right-hold drag: keep contact stationary until iOS long-press engages
+                    // (~480 ms) and drag slop breaks, then forward live moves until WM_RBUTTONUP.
+                    let right_move_action = if let Ok(mut rh) = rh_c.lock() {
+                        if !rh.active || !rh.button_down {
+                            None
+                        } else {
+                            let elapsed_ms = rh
+                                .down_at
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            let dx = cx - rh.down_x;
+                            let dy = cy - rh.down_y;
+                            if !rh.drag_active
+                                && elapsed_ms >= RIGHT_HOLD_DRAG_READY_MS
+                                && (dx * dx + dy * dy) >= drag_slop_sq
+                            {
+                                rh.drag_active = true;
+                            }
+                            Some(rh.drag_active)
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(drag_now) = right_move_action {
+                        if drag_now {
+                            let clamped_x = cx.clamp(rect.x, rect.x + (rect.width as i32).saturating_sub(1));
+                            let clamped_y = cy.clamp(rect.y, rect.y + (rect.height as i32).saturating_sub(1));
+                            if let Some((hid_x, hid_y)) = map_client_px_to_ios_hid_from_rect_with_crop(
+                                clamped_x,
+                                clamped_y,
+                                rect,
+                                rot,
+                                active_dims,
+                                crop,
+                            ) {
+                                if let Ok(mut rh) = rh_c.lock() {
+                                    if rh.active {
+                                        rh.hid = (hid_x, hid_y);
+                                    }
+                                }
+                                router_c.handle_pointer_event(StagePointerEvent::Move { hid_x, hid_y });
+                            }
+                        }
                         return true;
                     }
                     return false;
                 }
                 if msg == 0x0200 && was_captured {
+                    let mut fire_home_now = false;
+                    let mut flush_down_hid: Option<(u16, u16)> = None;
+                    let mut suppress_move = false;
+                    let horiz_breakaway_px = (14.0 * scale).round().max(12.0) as i32;
+                    if let Ok(mut hb) = hb_c.lock() {
+                        if hb.down_in_home_bar {
+                            let up_px = hb.down_y - cy;
+                            let dx = (cx - hb.down_x).abs();
+                            let held_ms = hb.down_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                            hb.max_upward_px = hb.max_upward_px.max(up_px);
+                            if hb.home_fired {
+                                suppress_move = true;
+                            } else {
+                                let min_swipe_up = ((rect.height as i32) / 42).clamp(14, 24);
+                                if up_px >= min_swipe_up && up_px * 3 >= dx * 2 {
+                                    hb.home_fired = true;
+                                    hb.home_bar_gen = hb.home_bar_gen.wrapping_add(1);
+                                    hb.buffered_down_hid = None;
+                                    hb.buffered_edge_hid = None;
+                                    hb.last_tap_at = None;
+                                    fire_home_now = true;
+                                    suppress_move = true;
+                                } else if dx >= horiz_breakaway_px && dx > up_px {
+                                    // Horizontal swipe along bottom home bar: flush edge-snapped Down and forward live
+                                    hb.home_bar_gen = hb.home_bar_gen.wrapping_add(1);
+                                    flush_down_hid = hb.buffered_edge_hid.take().or_else(|| hb.buffered_down_hid.take());
+                                    hb.down_in_home_bar = false;
+                                    hb.drag_active = true;
+                                } else if held_ms >= HOME_BAR_HOLD_RELEASE_MS {
+                                    hb.home_bar_gen = hb.home_bar_gen.wrapping_add(1);
+                                    hb.buffered_edge_hid = None;
+                                    flush_down_hid = hb.buffered_down_hid.take();
+                                    hb.down_in_home_bar = false;
+                                } else {
+                                    suppress_move = true;
+                                }
+                            }
+                        }
+                        if !suppress_move && !hb.down_in_home_bar && !hb.drag_active {
+                            let dx = cx - hb.down_x;
+                            let dy = cy - hb.down_y;
+                            if dx * dx + dy * dy < drag_slop_sq {
+                                suppress_move = true;
+                            } else {
+                                hb.drag_active = true;
+                            }
+                        }
+                    }
+                    if fire_home_now {
+                        let st_bg = st_hb.clone();
+                        let wd_bg = wd_hb.clone();
+                        let r_bg = router_c.clone();
+                        let uw_pin = ui_p_w.clone();
+                        let rot_pin = rot;
+                        std::thread::spawn(move || {
+                            let _ = execute_tahap259_bottom_nav(&st_bg, &wd_bg, &r_bg, "home");
+                        });
+                        if server_v4::get_hydrated_unlock_pin().is_some() {
+                            spawn_smart_passcode_autofill(uw_pin, rot_pin, false, true, None);
+                        }
+                        return true;
+                    }
+                    if let Some((bx, by)) = flush_down_hid {
+                        if let Ok(mut hb) = hb_c.lock() {
+                            hb.last_sent_hid = (bx, by);
+                        }
+                        router_c.handle_pointer_event(StagePointerEvent::Down { hid_x: bx, hid_y: by });
+                    }
+                    if suppress_move {
+                        return true;
+                    }
                     let clamped_x = cx.clamp(rect.x, rect.x + (rect.width as i32).saturating_sub(1));
                     let clamped_y = cy.clamp(rect.y, rect.y + (rect.height as i32).saturating_sub(1));
                     if let Some((hid_x, hid_y)) = map_client_px_to_ios_hid_from_rect_with_crop(
@@ -4227,23 +6350,158 @@ pub fn run_native_ui(
                         active_dims,
                         crop,
                     ) {
+                        if let Ok(mut hb) = hb_c.lock() {
+                            hb.last_sent_hid = (hid_x, hid_y);
+                        }
                         router_c.handle_pointer_event(StagePointerEvent::Move { hid_x, hid_y });
                     }
                     return true;
                 }
                 if is_up && was_captured {
                     cap_c.store(false, Ordering::SeqCst);
-                    let clamped_x = cx.clamp(rect.x, rect.x + (rect.width as i32).saturating_sub(1));
-                    let clamped_y = cy.clamp(rect.y, rect.y + (rect.height as i32).saturating_sub(1));
-                    if let Some((hid_x, hid_y)) = map_client_px_to_ios_hid_from_rect_with_crop(
-                        clamped_x,
-                        clamped_y,
-                        rect,
-                        rot,
-                        active_dims,
-                        crop,
-                    ) {
-                        router_c.handle_pointer_event(StagePointerEvent::Up { hid_x, hid_y });
+                    if let Ok(mut rh) = rh_c.lock() {
+                        rh.last_left_up_at = Some(Instant::now());
+                    }
+                    let mut already_fired = false;
+                    let mut buffered_tap_hid: Option<(u16, u16)> = None;
+                    let mut general_upward_swipe = false;
+                    let mut swipe_down_y = cy;
+                    let mut pinned_tap_hid: Option<(u16, u16)> = None;
+                    let trigger_home = if let Ok(mut hb) = hb_c.lock() {
+                        hb.home_bar_gen = hb.home_bar_gen.wrapping_add(1);
+                        swipe_down_y = hb.down_y;
+                        if !hb.down_in_home_bar && (hb.down_y - cy) >= 55 && (cx - hb.down_x).abs() <= (hb.down_y - cy) {
+                            general_upward_swipe = true;
+                        }
+                        if hb.down_in_home_bar {
+                            hb.down_in_home_bar = false;
+                            let fired = hb.home_fired;
+                            hb.home_fired = false;
+                            let saved_down = hb.buffered_down_hid.take();
+                            hb.buffered_edge_hid = None;
+                            if fired {
+                                already_fired = true;
+                                false
+                            } else {
+                                let elapsed = hb.down_at.map(|t| t.elapsed()).unwrap_or(Duration::from_secs(1));
+                                let up_px = hb.down_y - cy;
+                                let dx = (cx - hb.down_x).abs();
+                                let is_quick_tap = hb.max_upward_px < 12 && dx < 16 && elapsed < Duration::from_millis(280);
+                                let min_swipe_up = ((rect.height as i32) / 42).clamp(14, 24);
+                                let is_swipe_up = up_px >= min_swipe_up && up_px * 3 >= dx * 2;
+                                if is_swipe_up {
+                                    hb.last_tap_at = None;
+                                    true
+                                } else if is_quick_tap {
+                                    let is_double = hb.last_tap_at.is_some_and(|t| {
+                                        t.elapsed() <= Duration::from_millis(380)
+                                            && (cx - hb.last_tap_x).abs() < 28
+                                            && (cy - hb.last_tap_y).abs() < 28
+                                    });
+                                    if is_double {
+                                        hb.last_tap_at = None;
+                                        true
+                                    } else {
+                                        hb.last_tap_at = Some(Instant::now());
+                                        hb.last_tap_x = cx;
+                                        hb.last_tap_y = cy;
+                                        buffered_tap_hid = saved_down;
+                                        false
+                                    }
+                                } else {
+                                    hb.last_tap_at = None;
+                                    buffered_tap_hid = saved_down;
+                                    false
+                                }
+                            }
+                        } else {
+                            if !hb.drag_active {
+                                pinned_tap_hid = Some(hb.down_hid);
+                            }
+                            hb.drag_active = false;
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if already_fired {
+                        return true;
+                    }
+                    if trigger_home {
+                        let st_bg = st_hb.clone();
+                        let wd_bg = wd_hb.clone();
+                        let r_bg = router_c.clone();
+                        let uw_pin = ui_p_w.clone();
+                        let rot_pin = rot;
+                        std::thread::spawn(move || {
+                            let _ = execute_tahap259_bottom_nav(&st_bg, &wd_bg, &r_bg, "home");
+                        });
+                        if server_v4::get_hydrated_unlock_pin().is_some() {
+                            spawn_smart_passcode_autofill(uw_pin, rot_pin, false, true, None);
+                        }
+                        return true;
+                    }
+                    if let Some((bx, by)) = buffered_tap_hid {
+                        // Real 30 ms tap sequence so iOS never drops a 0 ms Down+Up inside the bottom bar
+                        router_c.cancel_active_touch();
+                        if !mirror::is_airplay_standalone_no_hid_active() {
+                            let steps = [
+                                iphone_link_apple::hid::TouchStep {
+                                    contact: true,
+                                    x: bx,
+                                    y: by,
+                                    sleep_ms: 30,
+                                },
+                                iphone_link_apple::hid::TouchStep {
+                                    contact: false,
+                                    x: bx,
+                                    y: by,
+                                    sleep_ms: 0,
+                                },
+                            ];
+                            let _ = iphone_link_apple::hid::dispatch_physical_touch_steps_async(&steps);
+                        }
+                        return true;
+                    }
+                    if let Some((px, py)) = pinned_tap_hid {
+                        router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: px, hid_y: py });
+                    } else {
+                        let clamped_x = cx.clamp(rect.x, rect.x + (rect.width as i32).saturating_sub(1));
+                        let clamped_y = cy.clamp(rect.y, rect.y + (rect.height as i32).saturating_sub(1));
+                        if let Some((hid_x, hid_y)) = map_client_px_to_ios_hid_from_rect_with_crop(
+                            clamped_x,
+                            clamped_y,
+                            rect,
+                            rot,
+                            active_dims,
+                            crop,
+                        ) {
+                            router_c.handle_pointer_event(StagePointerEvent::Up { hid_x, hid_y });
+                        }
+                    }
+                    if general_upward_swipe && server_v4::get_hydrated_unlock_pin().is_some() {
+                        let down_ny = if rect.height > 0 {
+                            ((swipe_down_y - rect.y) as f64) / (rect.height as f64)
+                        } else {
+                            0.5
+                        };
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let prev_ms = LAST_SWIPE_AUTOFILL_EPOCH_MS.load(Ordering::Relaxed);
+                        if (AUTO_PIN_ARMED.load(Ordering::Relaxed) || down_ny >= 0.45)
+                            && now_ms.saturating_sub(prev_ms) >= 1500
+                        {
+                            LAST_SWIPE_AUTOFILL_EPOCH_MS.store(now_ms, Ordering::Relaxed);
+                            spawn_smart_passcode_autofill(
+                                ui_p_w.clone(),
+                                rot,
+                                false,
+                                down_ny >= 0.72,
+                                None,
+                            );
+                        }
                     }
                     return true;
                 }
@@ -4257,10 +6515,44 @@ pub fn run_native_ui(
             let rot_c = hooks_rot_deg.clone();
             let dims_c = live_video_dims.clone();
             let crop_c = live_manual_crop.clone();
+            let cap_w = pointer_captured_hook.clone();
             let router_c = input_router.clone();
+            let rh_w = right_hold_state.clone();
             Box::new(move |cx, cy, delta, is_horiz| {
                 if sub_c.pin_editing.load(Ordering::Relaxed) || !v_act.load(Ordering::Relaxed) {
                     return false;
+                }
+                // Guard single taps from stray Windows Precision Touchpad micro-jitter right after
+                // click release, without locking out intentional wheel notches or clear scrolls.
+                if cap_w.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let is_tiny_touchpad_noise = delta.abs() < 40 && (delta % 120) != 0;
+                let recent_left_tap = is_tiny_touchpad_noise
+                    && rh_w
+                        .lock()
+                        .ok()
+                        .and_then(|rh| rh.last_left_up_at)
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(60));
+                if recent_left_tap {
+                    return true;
+                }
+                let cancel_rh = if let Ok(mut rh) = rh_w.lock() {
+                    rh.last_wheel_at = Some(Instant::now());
+                    if rh.active {
+                        rh.active = false;
+                        rh.button_down = false;
+                        rh.drag_active = false;
+                        rh.gen = rh.gen.wrapping_add(1);
+                        Some(rh.hid)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((px, py)) = cancel_rh {
+                    router_c.handle_pointer_event(StagePointerEvent::Up { hid_x: px, hid_y: py });
                 }
                 let rect = rect_c.lock().map(|g| *g).unwrap_or_default();
                 let rot = rot_c.load(Ordering::Relaxed);
@@ -4278,11 +6570,20 @@ pub fn run_native_ui(
                 };
                 let ctrl = unsafe { ((win32().get_key_state)(VK_CONTROL) as u16 & 0x8000) != 0 }
                     || sub_c.ctrl_down.load(Ordering::Relaxed);
+                let shift = unsafe { ((win32().get_key_state)(0x10) as u16 & 0x8000) != 0 };
+                let (delta_x, delta_y) = if is_horiz {
+                    (delta, 0)
+                } else if shift && !ctrl {
+                    // Shift+Wheel on standard mice scrolls horizontally (wheel down -> scroll right)
+                    (-delta, 0)
+                } else {
+                    (0, delta)
+                };
                 router_c.handle_pointer_event(StagePointerEvent::Wheel {
                     hid_x,
                     hid_y,
-                    delta_y: if is_horiz { 0 } else { delta },
-                    delta_x: if is_horiz { delta } else { 0 },
+                    delta_y,
+                    delta_x,
                     ctrl,
                 });
                 true
@@ -4292,21 +6593,149 @@ pub fn run_native_ui(
             let sub_c = subclass_state.clone();
             let router_c = input_router.clone();
             let ui_k_w = ui.as_weak();
+            let pending_hi_surrogate = Arc::new(std::sync::atomic::AtomicU16::new(0));
+            let deactivate_clip_seq = Arc::new(AtomicU32::new(0));
+            let last_fast_paste_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
             Box::new(move |msg, wparam, lparam| {
                 if sub_c.pin_editing.load(Ordering::Relaxed) {
                     // CRITICAL (Bug #5): forward ONLY to Slint TextInput, zero bytes to HID or shortcuts!
                     return false;
                 }
+                // Handle WM_ACTIVATE focus transitions so ctrl_down never sticks across alt-tab/Raycast,
+                // and catch Raycast Alt+E emoji clipboard handoff if its synthetic paste missed activation.
+                if msg == 0x0006 {
+                    if wparam == 0 {
+                        sub_c.ctrl_down.store(false, Ordering::SeqCst);
+                        deactivate_clip_seq.store(
+                            crate::ocr_engine::get_clipboard_sequence_number(),
+                            Ordering::SeqCst,
+                        );
+                    } else if sub_c.phase_running.load(Ordering::Relaxed)
+                        && iphone_link_apple::physical_stream::is_physical_pasteboard_active()
+                    {
+                        let prev_seq = deactivate_clip_seq.load(Ordering::Relaxed);
+                        let cur_seq = crate::ocr_engine::get_clipboard_sequence_number();
+                        if cur_seq != 0 && cur_seq != prev_seq {
+                            if let Some(txt) = crate::ocr_engine::read_win32_clipboard() {
+                                let is_pure_emoji = !txt.is_empty()
+                                    && txt.len() <= 28
+                                    && txt.chars().any(|c| (c as u32) >= 0x2600)
+                                    && txt.chars().all(|c| {
+                                        !c.is_ascii_alphanumeric() && c != '\n' && c != '\r'
+                                    });
+                                if is_pure_emoji {
+                                    let paste_gen_before =
+                                        last_fast_paste_gen.load(Ordering::Relaxed);
+                                    let paste_gen_ref = last_fast_paste_gen.clone();
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(Duration::from_millis(120));
+                                        if paste_gen_ref.load(Ordering::Relaxed) != paste_gen_before
+                                        {
+                                            return;
+                                        }
+                                        iphone_link_apple::diag_log::record(
+                                            "pasteboard",
+                                            &format!("activate_emoji_paste len={}", txt.len()),
+                                        );
+                                        if iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&txt).is_ok() {
+                                            LAST_SYNCED_WIN_CLIP_SEQ.store(cur_seq, Ordering::SeqCst);
+                                            LAST_PUSHED_TO_IPHONE_SEQ.store(cur_seq, Ordering::SeqCst);
+                                            std::thread::sleep(Duration::from_millis(65));
+                                            let _ = send_ios_cmd_v();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+                let trigger_fast_paste = |trigger: &'static str| {
+                    last_fast_paste_gen.fetch_add(1, Ordering::SeqCst);
+                    let cur_seq = crate::ocr_engine::get_clipboard_sequence_number();
+                    let has_files = crate::ocr_engine::read_win32_clipboard_files()
+                        .is_some_and(|v| v.iter().any(|p| p.is_file()));
+                    let snap_text = if has_files {
+                        None
+                    } else {
+                        crate::ocr_engine::read_win32_clipboard().filter(|t| !t.is_empty())
+                    };
+                    std::thread::spawn(move || {
+                        let pushed = if let Some(txt) = snap_text {
+                            iphone_link_apple::diag_log::record(
+                                "pasteboard",
+                                &format!("fast_paste trigger={trigger} kind=text len={}", txt.len()),
+                            );
+                            iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&txt)
+                                .is_ok()
+                        } else if has_files
+                            || cur_seq != LAST_PUSHED_TO_IPHONE_SEQ.load(Ordering::Relaxed)
+                        {
+                            iphone_link_apple::diag_log::record(
+                                "pasteboard",
+                                &format!("fast_paste trigger={trigger} kind=sync has_files={has_files}"),
+                            );
+                            sync_pc_clipboard_to_iphone().is_ok()
+                        } else {
+                            false
+                        };
+                        if pushed {
+                            LAST_SYNCED_WIN_CLIP_SEQ.store(cur_seq, Ordering::SeqCst);
+                            LAST_PUSHED_TO_IPHONE_SEQ.store(cur_seq, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(65));
+                        }
+                        let _ = send_ios_cmd_v();
+                    });
+                };
+                if msg == 0x0302 {
+                    // WM_PASTE (direct paste message from external pickers/automation)
+                    if sub_c.phase_running.load(Ordering::Relaxed)
+                        && iphone_link_apple::physical_stream::is_physical_pasteboard_active()
+                    {
+                        trigger_fast_paste("wm_paste");
+                        return true;
+                    }
+                    return false;
+                }
+                if msg == 0x0109 {
+                    // WM_UNICHAR (UTF-32 character from external emoji/unicode pickers)
+                    if let Some(ch) = char::from_u32(wparam as u32) {
+                        if !ch.is_control()
+                            && sub_c.phase_running.load(Ordering::Relaxed)
+                            && sub_c.keyboard_enabled.load(Ordering::Relaxed)
+                        {
+                            if ch.is_ascii() {
+                                router_c.handle_key_event(StageKeyEvent::Char {
+                                    ch,
+                                    ctrl: false,
+                                    alt: false,
+                                });
+                            } else {
+                                enqueue_unicode_paste(ch);
+                            }
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 let api = win32();
-                let ctrl = unsafe { ((api.get_key_state)(VK_CONTROL) as u16 & 0x8000) != 0 }
-                    || sub_c.ctrl_down.load(Ordering::Relaxed);
+                let ctrl_os = unsafe { ((api.get_key_state)(VK_CONTROL) as u16 & 0x8000) != 0 };
+                let lctrl_os = unsafe { ((api.get_key_state)(0xA2) as u16 & 0x8000) != 0 }; // VK_LCONTROL
+                let ralt_os = unsafe { ((api.get_key_state)(0xA5) as u16 & 0x8000) != 0 }; // VK_RMENU (AltGr)
+                let ctrl_sub = sub_c.ctrl_down.load(Ordering::Relaxed);
+                let ctrl = if ralt_os && !lctrl_os {
+                    false
+                } else {
+                    ctrl_os || ctrl_sub
+                };
                 let alt = ((lparam & (1 << 29)) != 0)
+                    || ralt_os
                     || unsafe { ((api.get_key_state)(VK_MENU) as u16 & 0x8000) != 0 };
                 let shift = unsafe { ((api.get_key_state)(VK_SHIFT) as u16 & 0x8000) != 0 };
                 match msg {
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
                         let vk = (wparam & 0xFFFF) as u16;
-                        if vk == VK_CONTROL as u16 {
+                        if matches!(vk, 0x11 | 0xA2 | 0xA3) {
                             sub_c.ctrl_down.store(true, Ordering::SeqCst);
                             return true;
                         }
@@ -4314,6 +6743,18 @@ pub fn run_native_ui(
                             return false;
                         }
                         let repeat = (lparam & 0x4000_0000) != 0;
+                        // Fast synchronous clipboard capture on Ctrl+V OR Shift+Insert so external tools
+                        // like Raycast Emoji Picker (Alt+E -> set clipboard -> synthetic Ctrl+V/Shift+Ins
+                        // -> restore clipboard) never lose the race before our background thread reads!
+                        let is_ctrl_v = !repeat && ctrl && !alt && !shift && vk == 0x56;
+                        let is_shift_ins = !repeat && shift && !ctrl && !alt && vk == 0x2D;
+                        if (is_ctrl_v || is_shift_ins)
+                            && sub_c.phase_running.load(Ordering::Relaxed)
+                            && iphone_link_apple::physical_stream::is_physical_pasteboard_active()
+                        {
+                            trigger_fast_paste(if is_shift_ins { "shift_ins" } else { "ctrl_v" });
+                            return true;
+                        }
                         if vk == 0x7A && !repeat {
                             // F11 -> instant borderless fullscreen toggle
                             let uw = ui_k_w.clone();
@@ -4327,8 +6768,8 @@ pub fn run_native_ui(
                         if resolve_global_shortcut(vk, ctrl, alt, shift).is_some()
                             || (sub_c.phase_running.load(Ordering::Relaxed)
                                 && sub_c.keyboard_enabled.load(Ordering::Relaxed)
-                                && !ctrl
-                                && !alt)
+                                && !alt
+                                && (!ctrl || crate::native_input::is_editable_nav_vk(vk)))
                         {
                             router_c.handle_key_event(StageKeyEvent::KeyDown {
                                 vk,
@@ -4343,7 +6784,7 @@ pub fn run_native_ui(
                     }
                     WM_KEYUP | WM_SYSKEYUP => {
                         let vk = (wparam & 0xFFFF) as u16;
-                        if vk == VK_CONTROL as u16 {
+                        if matches!(vk, 0x11 | 0xA2 | 0xA3) {
                             sub_c.ctrl_down.store(false, Ordering::SeqCst);
                         }
                         router_c.handle_key_event(StageKeyEvent::KeyUp {
@@ -4355,7 +6796,23 @@ pub fn run_native_ui(
                         false
                     }
                     WM_CHAR => {
-                        if let Some(ch) = char::from_u32((wparam & 0xFFFF) as u32) {
+                        let code_unit = (wparam & 0xFFFF) as u16;
+                        if (0xD800..=0xDBFF).contains(&code_unit) {
+                            pending_hi_surrogate.store(code_unit, Ordering::SeqCst);
+                            return true;
+                        }
+                        let decoded_char = if (0xDC00..=0xDFFF).contains(&code_unit) {
+                            let hi = pending_hi_surrogate.swap(0, Ordering::SeqCst);
+                            if hi != 0 {
+                                char::decode_utf16([hi, code_unit]).next().and_then(|r| r.ok())
+                            } else {
+                                None
+                            }
+                        } else {
+                            pending_hi_surrogate.store(0, Ordering::SeqCst);
+                            char::from_u32(u32::from(code_unit))
+                        };
+                        if let Some(ch) = decoded_char {
                             if ch < ' ' || ch.is_control() {
                                 return true;
                             }
@@ -4364,13 +6821,552 @@ pub fn run_native_ui(
                                 && sub_c.phase_running.load(Ordering::Relaxed)
                                 && sub_c.keyboard_enabled.load(Ordering::Relaxed)
                             {
-                                router_c.handle_key_event(StageKeyEvent::Char { ch, ctrl, alt });
+                                if ch.is_ascii() {
+                                    router_c.handle_key_event(StageKeyEvent::Char { ch, ctrl, alt });
+                                } else {
+                                    enqueue_unicode_paste(ch);
+                                }
                                 return true;
                             }
                         }
                         false
                     }
                     _ => false,
+                }
+            })
+        },
+        on_drag_hover: {
+            let sub_c = subclass_state.clone();
+            let ui_h_w = ui.as_weak();
+            Box::new(move |ev| {
+                let Some(u) = ui_h_w.upgrade() else { return false };
+                match ev {
+                    DropHoverEvent::Enter { kind, .. } => {
+                        if !sub_c.phase_running.load(Ordering::Relaxed) {
+                            u.set_drop_overlay_visible(false);
+                            return false;
+                        }
+                        let sub = match kind {
+                            DropPreviewKind::Files {
+                                count,
+                                all_images,
+                                first_name,
+                            } => {
+                                if count <= 1 {
+                                    if !first_name.is_empty() {
+                                        first_name
+                                    } else if all_images {
+                                        "Photo".to_string()
+                                    } else {
+                                        "File".to_string()
+                                    }
+                                } else if all_images {
+                                    format!("{count} photos")
+                                } else {
+                                    format!("{count} files")
+                                }
+                            }
+                            DropPreviewKind::Image => "Image".to_string(),
+                            DropPreviewKind::Url => "Link".to_string(),
+                            DropPreviewKind::Text => "Text".to_string(),
+                        };
+                        u.set_drop_overlay_title(SharedString::from("Drop here"));
+                        u.set_drop_overlay_subtitle(SharedString::from(sub));
+                        u.set_drop_overlay_visible(true);
+                        true
+                    }
+                    DropHoverEvent::Over { .. } => sub_c.phase_running.load(Ordering::Relaxed),
+                    DropHoverEvent::Leave => {
+                        u.set_drop_overlay_visible(false);
+                        false
+                    }
+                }
+            })
+        },
+        on_content_dropped: {
+            let sub_c = subclass_state.clone();
+            let ui_d_w = ui.as_weak();
+            let rot_d = hooks_rot_deg.clone();
+            let rect_d = active_rect_shared.clone();
+            let dims_d = live_video_dims.clone();
+            let crop_d = live_manual_crop.clone();
+            Box::new(move |payload, drop_pt| {
+                let rot = rot_d.load(Ordering::Relaxed);
+                let drop_norm = drop_pt.and_then(|(cx, cy)| {
+                    let rect = rect_d.lock().map(|g| *g).unwrap_or_default();
+                    let active_dims = dims_d.lock().map(|g| *g).unwrap_or((0, 0));
+                    let crop = crop_d.lock().map(|g| *g).unwrap_or((0, 0, 0, 0));
+                    map_client_px_to_ios_hid_from_rect_with_crop(
+                        cx,
+                        cy,
+                        rect,
+                        rot,
+                        active_dims,
+                        crop,
+                    )
+                    .map(|(hx, hy)| crate::native_input::ios_hid_to_stage_norm(hx, hy, u32::from(rot)))
+                });
+                if !sub_c.phase_running.load(Ordering::Relaxed) {
+                    return;
+                }
+                let uw = ui_d_w.clone();
+
+                let truncate_err = |raw: &str| -> String {
+                    let clean = raw.replace('\n', " ").trim().to_string();
+                    if clean.chars().count() > 56 {
+                        let s: String = clean.chars().take(53).collect();
+                        format!("{s}...")
+                    } else {
+                        clean
+                    }
+                };
+
+                let format_upload_dest = |dests: &[iphone_link_apple::physical_stream::UploadedFileDestination]| -> String {
+                    let Some(first) = dests.first() else {
+                        return "Transferred".to_string();
+                    };
+                    if dests.len() == 1 {
+                        if first.in_files_app {
+                            format!("Saved to On My iPhone > {}", first.app_name)
+                        } else {
+                            format!("Saved to {}", first.location_label)
+                        }
+                    } else if first.in_files_app {
+                        format!(
+                            "Saved {} files to On My iPhone > {}",
+                            dests.len(),
+                            first.app_name
+                        )
+                    } else {
+                        format!("Saved {} files to {}", dests.len(), first.location_label)
+                    }
+                };
+
+                let make_progress_cb = |uw_p: slint::Weak<MainWindow>,
+                                        label: String|
+                 -> Arc<dyn Fn(usize, usize) + Send + Sync> {
+                    let last_report = Arc::new(Mutex::new((0usize, Instant::now() - Duration::from_secs(1))));
+                    Arc::new(move |written: usize, total: usize| {
+                        if total == 0 {
+                            return;
+                        }
+                        let pct = ((written.saturating_mul(100)) / total).min(100);
+                        let should_emit = if let Ok(mut st) = last_report.lock() {
+                            let (prev_pct, prev_at) = *st;
+                            if pct == 100
+                                || pct >= prev_pct.saturating_add(8)
+                                || prev_at.elapsed() >= Duration::from_millis(180)
+                            {
+                                *st = (pct, Instant::now());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if should_emit {
+                            show_mirror_toast(uw_p.clone(), format!("Uploading {label} ({pct}%)"), 0);
+                        }
+                    })
+                };
+
+                match payload {
+                    DropPayload::Text(text) => {
+                        if text.trim().is_empty() {
+                            return;
+                        }
+                        let is_url = text.starts_with("http://") || text.starts_with("https://");
+                        show_mirror_toast(
+                            uw.clone(),
+                            if is_url { "Pasting link..." } else { "Pasting text..." }.to_string(),
+                            0,
+                        );
+                        std::thread::spawn(move || {
+                            const PASTE_DIFF_THRESHOLD_PX: u32 = 45;
+                            if !iphone_link_apple::physical_stream::is_physical_pasteboard_active() {
+                                show_mirror_toast(
+                                    uw,
+                                    "Transfer failed: iPhone pasteboard inactive".to_string(),
+                                    2600,
+                                );
+                                return;
+                            }
+                            if let Err(e) = iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&text) {
+                                show_mirror_toast(
+                                    uw,
+                                    format!("Paste failed: {}", truncate_err(&e)),
+                                    2800,
+                                );
+                                return;
+                            }
+                            let try_paste = || -> bool {
+                                let before = capture_live_rgba_for_ocr(120, 260);
+                                if !send_ios_cmd_v() {
+                                    return false;
+                                }
+                                std::thread::sleep(Duration::from_millis(280));
+                                let Some((ref b_rgba, bw, bh)) = before else {
+                                    return true;
+                                };
+                                capture_live_rgba_for_ocr(bw, bh)
+                                    .map(|(a_rgba, aw, ah)| {
+                                        count_paste_diff_pixels(b_rgba, &a_rgba, aw, ah)
+                                            >= PASTE_DIFF_THRESHOLD_PX
+                                    })
+                                    .unwrap_or(false)
+                            };
+                            let mut accepted = try_paste();
+                            if !accepted {
+                                if let Some((nx, ny)) = drop_norm {
+                                    dispatch_stage_tap(nx.clamp(0.06, 0.94), ny.clamp(0.08, 0.94), rot);
+                                    std::thread::sleep(Duration::from_millis(280));
+                                    accepted = try_paste();
+                                }
+                            }
+                            let msg = if accepted {
+                                if is_url { "Pasted link" } else { "Pasted text" }
+                            } else {
+                                "Copied to iPhone clipboard"
+                            };
+                            show_mirror_toast(uw, msg.to_string(), 1800);
+                        });
+                        return;
+                    }
+                    DropPayload::ImagePng { bytes, name } => {
+                        if bytes.is_empty() {
+                            return;
+                        }
+                        show_mirror_toast(uw.clone(), "Pasting image...".to_string(), 0);
+                        std::thread::spawn(move || {
+                            const PASTE_DIFF_THRESHOLD_PX: u32 = 65;
+                            let pb_active = iphone_link_apple::physical_stream::is_physical_pasteboard_active();
+                            let try_cmd_v = |large: bool| -> bool {
+                                let before = capture_live_rgba_for_ocr(120, 260);
+                                if !send_ios_cmd_v() {
+                                    return false;
+                                }
+                                std::thread::sleep(Duration::from_millis(360));
+                                let Some((ref b_rgba, bw, bh)) = before else {
+                                    return true;
+                                };
+                                let mut best = capture_live_rgba_for_ocr(bw, bh)
+                                    .map(|(a, aw, ah)| count_paste_diff_pixels(b_rgba, &a, aw, ah))
+                                    .unwrap_or(0);
+                                if best < PASTE_DIFF_THRESHOLD_PX && large {
+                                    std::thread::sleep(Duration::from_millis(420));
+                                    if let Some((a, aw, ah)) = capture_live_rgba_for_ocr(bw, bh) {
+                                        best = best.max(count_paste_diff_pixels(b_rgba, &a, aw, ah));
+                                    }
+                                }
+                                best >= PASTE_DIFF_THRESHOLD_PX
+                            };
+                            if pb_active && bytes.len() <= MAX_PASTEBOARD_FILE_BYTES {
+                                if iphone_link_apple::physical_stream::set_iphone_pasteboard_named_item(
+                                    &["public.png"],
+                                    &bytes,
+                                    Some(&name),
+                                )
+                                .is_ok()
+                                {
+                                    let large = bytes.len() > 256 * 1024;
+                                    let mut accepted = try_cmd_v(large);
+                                    if !accepted {
+                                        if let Some((nx, ny)) = drop_norm {
+                                            dispatch_stage_tap(nx.clamp(0.06, 0.94), ny.clamp(0.08, 0.94), rot);
+                                            std::thread::sleep(Duration::from_millis(320));
+                                            accepted = try_cmd_v(large);
+                                        }
+                                    }
+                                    if accepted {
+                                        show_mirror_toast(uw, "Pasted image".to_string(), 1500);
+                                        return;
+                                    }
+                                }
+                            }
+                            if !iphone_link_apple::physical_stream::is_physical_file_xfer_active() {
+                                show_mirror_toast(
+                                    uw,
+                                    "Transfer failed: iPhone file transfer channel inactive".to_string(),
+                                    2800,
+                                );
+                                return;
+                            }
+                            let cb = make_progress_cb(uw.clone(), name.clone());
+                            match iphone_link_apple::physical_stream::upload_file_to_iphone_with_progress(
+                                &name,
+                                bytes,
+                                Some(cb),
+                            ) {
+                                Ok(dest) => {
+                                    if dest.in_files_app
+                                        && is_ios_document_picker_open(&capture_ocr_norm_boxes())
+                                        && select_file_in_ios_document_picker(&dest.filename, &dest.app_name, rot)
+                                    {
+                                        show_mirror_toast(uw, format!("Attached {}", dest.filename), 1800);
+                                    } else {
+                                        if dest.in_files_app {
+                                            arm_passive_document_picker_watcher(
+                                                uw.clone(),
+                                                dest.filename.clone(),
+                                                dest.app_name.clone(),
+                                                rot,
+                                            );
+                                        }
+                                        let msg = format_upload_dest(&[dest]);
+                                        show_mirror_toast(uw, msg, 2400);
+                                    }
+                                }
+                                Err(e) => {
+                                    show_mirror_toast(
+                                        uw,
+                                        format!("Transfer failed: {}", truncate_err(&e)),
+                                        3200,
+                                    );
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    DropPayload::Files(paths) => {
+                        let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+                        iphone_link_apple::diag_log::record(
+                            "file_xfer",
+                            &format!(
+                                "drop_recv count={} running={} xfer_active={} pb_active={} drop_norm={:?}",
+                                files.len(),
+                                sub_c.phase_running.load(Ordering::Relaxed),
+                                iphone_link_apple::physical_stream::is_physical_file_xfer_active(),
+                                iphone_link_apple::physical_stream::is_physical_pasteboard_active(),
+                                drop_norm.map(|(x, y)| ((x * 100.0).round() as i32, (y * 100.0).round() as i32)),
+                            ),
+                        );
+                        if files.is_empty() {
+                            return;
+                        }
+                        let all_images = files.iter().all(|p| is_image_drop_path(p));
+                        let pending_msg = if all_images {
+                            if files.len() == 1 {
+                                "Pasting photo...".to_string()
+                            } else {
+                                format!("Pasting {} photos...", files.len())
+                            }
+                        } else if files.len() == 1 {
+                            let fname = files[0]
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file");
+                            format!("Uploading {fname}...")
+                        } else {
+                            format!("Uploading {} files...", files.len())
+                        };
+                        show_mirror_toast(uw.clone(), pending_msg, 0);
+
+                        std::thread::spawn(move || {
+                            const PASTE_DIFF_THRESHOLD_PX: u32 = 65;
+                            let pb_active = iphone_link_apple::physical_stream::is_physical_pasteboard_active();
+
+                            let try_cmd_v_and_verify = |large_file: bool| -> (bool, u32) {
+                                let before = capture_live_rgba_for_ocr(120, 260);
+                                let sent = send_ios_cmd_v();
+                                if !sent {
+                                    return (false, 0);
+                                }
+                                std::thread::sleep(Duration::from_millis(380));
+                                let Some((ref b_rgba, bw, bh)) = before else {
+                                    return (true, 0);
+                                };
+                                let mut best_diff = 0u32;
+                                if let Some((a_rgba, aw, ah)) = capture_live_rgba_for_ocr(bw, bh) {
+                                    best_diff = count_paste_diff_pixels(b_rgba, &a_rgba, aw, ah);
+                                }
+                                if best_diff < PASTE_DIFF_THRESHOLD_PX && large_file {
+                                    std::thread::sleep(Duration::from_millis(450));
+                                    if let Some((a_rgba, aw, ah)) = capture_live_rgba_for_ocr(bw, bh) {
+                                        best_diff = best_diff.max(count_paste_diff_pixels(b_rgba, &a_rgba, aw, ah));
+                                    }
+                                }
+                                if best_diff >= PASTE_DIFF_THRESHOLD_PX && is_allow_paste_dialog_visible() {
+                                    iphone_link_apple::diag_log::record("file_xfer", "allow_paste_prompt=true");
+                                    let wait_end = Instant::now() + Duration::from_secs(5);
+                                    while Instant::now() < wait_end && is_allow_paste_dialog_visible() {
+                                        std::thread::sleep(Duration::from_millis(320));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(420));
+                                    if let Some((a_rgba, aw, ah)) = capture_live_rgba_for_ocr(bw, bh) {
+                                        best_diff = count_paste_diff_pixels(b_rgba, &a_rgba, aw, ah);
+                                    }
+                                }
+                                (best_diff >= PASTE_DIFF_THRESHOLD_PX, best_diff)
+                            };
+
+                            let mut pasted_names: Vec<String> = Vec::new();
+                            let mut attached_names: Vec<String> = Vec::new();
+                            let mut native_attach_queue: Vec<&PathBuf> = Vec::new();
+
+                            // 1. Images: fast inline paste via pasteboard + Cmd+V. Only retry at the
+                            //    actual drop coordinates (never tap blindly at a fixed bottom offset).
+                            for (idx, p) in files.iter().enumerate() {
+                                let file_bytes = std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+                                if !is_image_drop_path(p) {
+                                    native_attach_queue.push(p);
+                                    continue;
+                                }
+                                let utis = infer_apple_utis_for_path(p);
+                                let primary_uti = utis.first().copied().unwrap_or("public.png");
+                                let can_try_paste = pb_active
+                                    && file_bytes > 0
+                                    && file_bytes <= MAX_PASTEBOARD_FILE_BYTES;
+                                if !can_try_paste {
+                                    native_attach_queue.push(p);
+                                    continue;
+                                }
+                                match push_file_to_iphone_pasteboard(p) {
+                                    Ok(name) => {
+                                        let large_file = file_bytes > 256 * 1024;
+                                        let (mut accepted, mut diff_px) = try_cmd_v_and_verify(large_file);
+                                        let mut used_attempt = 1u8;
+
+                                        if !accepted && idx == 0 {
+                                            if let Some((nx, ny)) = drop_norm {
+                                                dispatch_stage_tap(
+                                                    nx.clamp(0.06, 0.94),
+                                                    ny.clamp(0.08, 0.94),
+                                                    rot,
+                                                );
+                                                std::thread::sleep(Duration::from_millis(320));
+                                                let (ok2, d2) = try_cmd_v_and_verify(large_file);
+                                                accepted = ok2;
+                                                diff_px = d2;
+                                                used_attempt = 2;
+                                            }
+                                        }
+
+                                        iphone_link_apple::diag_log::record(
+                                            "file_xfer",
+                                            &format!(
+                                                "paste_drop idx={idx} uti={primary_uti} bytes={file_bytes} attempt={used_attempt} diff_px={diff_px} accepted={accepted}"
+                                            ),
+                                        );
+                                        if accepted {
+                                            pasted_names.push(name);
+                                            if idx + 1 < files.len() {
+                                                std::thread::sleep(Duration::from_millis(220));
+                                            }
+                                        } else {
+                                            native_attach_queue.push(p);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        iphone_link_apple::diag_log::record(
+                                            "file_xfer",
+                                            &format!("pb_drop_err uti={primary_uti} err={e}"),
+                                        );
+                                        native_attach_queue.push(p);
+                                    }
+                                }
+                            }
+
+                            // 2. Non-image files & fallback images: stream upload with live progress,
+                            //    auto-select if document picker is open, and enqueue every uploaded file
+                            //    into the multi-file passive picker watcher.
+                            let mut uploaded_only: Vec<iphone_link_apple::physical_stream::UploadedFileDestination> =
+                                Vec::new();
+                            let mut last_err: Option<String> = None;
+                            let total_uploads = native_attach_queue.len();
+
+                            for (u_idx, p) in native_attach_queue.into_iter().enumerate() {
+                                let name = p
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("file")
+                                    .to_string();
+                                if !iphone_link_apple::physical_stream::is_physical_file_xfer_active() {
+                                    last_err = Some("iPhone file transfer channel inactive".into());
+                                    continue;
+                                }
+                                let progress_label = if total_uploads > 1 {
+                                    format!("{}/{}: {}", u_idx + 1, total_uploads, name)
+                                } else {
+                                    name.clone()
+                                };
+                                let cb = make_progress_cb(uw.clone(), progress_label);
+                                let upload_res = match std::fs::metadata(p) {
+                                    Ok(meta) if (meta.len() as usize) > MAX_IPHONE_FILE_XFER_BYTES => {
+                                        Err(format!("{name} exceeds 200 MB limit"))
+                                    }
+                                    Ok(_) => match std::fs::read(p) {
+                                        Ok(bytes) => iphone_link_apple::physical_stream::upload_file_to_iphone_with_progress(
+                                            &name,
+                                            bytes,
+                                            Some(cb),
+                                        ),
+                                        Err(e) => Err(format!("read failed: {e}")),
+                                    },
+                                    Err(e) => Err(format!("stat failed: {e}")),
+                                };
+                                match upload_res {
+                                    Ok(dest) => {
+                                        let mut attached = false;
+                                        if dest.in_files_app
+                                            && is_ios_document_picker_open(&capture_ocr_norm_boxes())
+                                        {
+                                            attached = select_file_in_ios_document_picker(
+                                                &dest.filename,
+                                                &dest.app_name,
+                                                rot,
+                                            );
+                                            iphone_link_apple::diag_log::record(
+                                                "file_xfer",
+                                                &format!(
+                                                    "picker_autoselect ok={attached} folder={}",
+                                                    dest.app_name
+                                                ),
+                                            );
+                                        }
+                                        if attached {
+                                            attached_names.push(dest.filename);
+                                        } else {
+                                            if dest.in_files_app {
+                                                arm_passive_document_picker_watcher(
+                                                    uw.clone(),
+                                                    dest.filename.clone(),
+                                                    dest.app_name.clone(),
+                                                    rot,
+                                                );
+                                            }
+                                            uploaded_only.push(dest);
+                                        }
+                                    }
+                                    Err(e) => last_err = Some(e),
+                                }
+                            }
+
+                            let (final_msg, dur_ms) = if !uploaded_only.is_empty() {
+                                (format_upload_dest(&uploaded_only), 2600u64)
+                            } else if !pasted_names.is_empty() && attached_names.is_empty() {
+                                let msg = if pasted_names.len() == 1 {
+                                    format!("Pasted {}", pasted_names[0])
+                                } else {
+                                    format!("Pasted {} photos", pasted_names.len())
+                                };
+                                (msg, 1600u64)
+                            } else if !attached_names.is_empty() {
+                                let total = pasted_names.len() + attached_names.len();
+                                let msg = if total == 1 {
+                                    format!("Attached {}", attached_names[0])
+                                } else {
+                                    format!("Attached {total} files")
+                                };
+                                (msg, 1800u64)
+                            } else if let Some(err) = last_err {
+                                (format!("Transfer failed: {}", truncate_err(&err)), 3200u64)
+                            } else {
+                                ("Transfer failed".to_string(), 2400u64)
+                            };
+                            show_mirror_toast(uw, final_msg, dur_ms);
+                        });
+                    }
                 }
             })
         },
@@ -4390,28 +7386,31 @@ pub fn run_native_ui(
                 let is_land = u.get_is_landscape();
                 let rot_deg = u.get_rotation_deg().clamp(0, 359) as u16;
                 let fit_mode = fit_mode_to_enum(&u.get_fit_mode().to_string());
-                let drawer_w_log = if u.get_drawer_open() {
-                    let dw = u.get_drawer_animated_w();
-                    if dw > 1.0 { dw } else { NATIVE_DRAWER_WIDTH }
-                } else {
-                    0.0
-                };
+                let drawer_w_log = 0.0;
                 let (vid_w, vid_h) = dims_c.lock().map(|g| *g).unwrap_or((0, 0));
+                let chromeless = u.get_chromeless_mirror();
+                let profile = u.get_device_profile().to_string();
+                let corner_r = compute_iphone_corner_radius_px(cw, ch, scale, chromeless, is_fs);
+                sync_active_dcomp_rounded_clip(cw, ch, corner_r);
+                u.set_corner_radius_px(corner_r / scale);
+                if chromeless && is_hover_bar_visible() {
+                    reposition_hover_bar_above_owner();
+                }
                 let prev_rect = rect_c.lock().ok().map(|g| *g);
-                let rect = clamp_video_rect_to_stage(
-                    compute_active_video_physical_rect_with_drawer_w_and_mode(
-                        cw,
-                        ch,
-                        scale,
-                        drawer_w_log,
-                        is_fs,
-                        is_land,
-                        vid_w,
-                        vid_h,
-                        rot_deg,
-                        fit_mode,
-                        mirror::is_airplay_active(),
-                    ),
+                let rect = compute_chromeless_active_video_rect(
+                    cw,
+                    ch,
+                    scale,
+                    drawer_w_log,
+                    is_fs,
+                    is_land,
+                    chromeless,
+                    vid_w,
+                    vid_h,
+                    rot_deg,
+                    fit_mode,
+                    mirror::is_airplay_active(),
+                    &profile,
                 );
                 let rect_changed = prev_rect
                     .map(|p| (p.x, p.y, p.width, p.height) != (rect.x, rect.y, rect.width, rect.height))
@@ -4485,7 +7484,7 @@ pub fn run_native_ui(
 
     let host_hwnd = match create_single_dcomp_host(
         "iPhone Link",
-        gpu,
+        gpu.clone(),
         wx0,
         wy0,
         wphys0,
@@ -4502,6 +7501,275 @@ pub fn run_native_ui(
             server.stop();
             return 1;
         }
+    };
+
+    // Create separate owned floating Apple HIG Hover Bar HWND (positioned ABOVE the iPhone screen)
+    let hover_bar_ui: Option<HoverBarWindow> = match HoverBarWindow::new() {
+        Ok(bar) => {
+            bar.set_dark_mode(init_dark);
+            bar.set_lang_en(init_en);
+            bar.set_audio_muted(init_muted);
+            bar.set_drawer_open(false);
+            bar.set_more_open(false);
+            if bar.show().is_ok() && create_hover_bar_host(host_hwnd, gpu.clone()).is_ok() {
+                let uw = ui.as_weak();
+                bar.on_close_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_close_window(); } }
+                });
+                bar.on_minimize_clicked({
+                    let uw = uw.clone();
+                    move || {
+                        set_hover_bar_visible(false);
+                        if let Some(u) = uw.upgrade() { u.invoke_minimize_window(); }
+                    }
+                });
+                bar.on_fullscreen_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_toggle_fullscreen(); } }
+                });
+                bar.on_home_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_nav_home(); } }
+                });
+                bar.on_switcher_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_nav_recent(); } }
+                });
+                bar.on_audio_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_toggle_audio_mute(); } }
+                });
+                bar.on_settings_clicked({
+                    let uw = uw.clone();
+                    move || {
+                        if let Some(u) = uw.upgrade() { u.invoke_toggle_drawer(); }
+                    }
+                });
+                bar.on_more_toggled(move |open| {
+                    set_hover_bar_more_open(open);
+                    flush_active_hover_bar_ui_frame();
+                });
+                bar.on_rotate_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_toggle_landscape(); } }
+                });
+                bar.on_restart_clicked({
+                    let uw = uw.clone();
+                    move || { if let Some(u) = uw.upgrade() { u.invoke_restart_mirror(); } }
+                });
+                bar.on_stop_clicked({
+                    let uw = uw.clone();
+                    move || {
+                        set_hover_bar_more_open(false);
+                        set_hover_bar_visible(false);
+                        if let Some(u) = uw.upgrade() { u.invoke_stop_mirror(); }
+                    }
+                });
+                Some(bar)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
+    fn sync_settings_from_main(u: &MainWindow, s: &SettingsWindow) {
+        if s.get_dark_mode() != u.get_dark_mode() { s.set_dark_mode(u.get_dark_mode()); }
+        if s.get_lang_en() != u.get_lang_en() { s.set_lang_en(u.get_lang_en()); }
+        let streaming_now = u.get_phase() == "running" || u.get_phase() == "starting";
+        if s.get_is_streaming_or_starting() != streaming_now { s.set_is_streaming_or_starting(streaming_now); }
+        if s.get_fit_mode() != u.get_fit_mode() { s.set_fit_mode(u.get_fit_mode()); }
+        if s.get_device_profile() != u.get_device_profile() { s.set_device_profile(u.get_device_profile()); }
+        if s.get_auto_rotate() != u.get_auto_rotate() { s.set_auto_rotate(u.get_auto_rotate()); }
+        if s.get_stream_mode() != u.get_stream_mode() { s.set_stream_mode(u.get_stream_mode()); }
+        if s.get_crop_top() != u.get_crop_top() { s.set_crop_top(u.get_crop_top()); }
+        if s.get_crop_bottom() != u.get_crop_bottom() { s.set_crop_bottom(u.get_crop_bottom()); }
+        if s.get_crop_left() != u.get_crop_left() { s.set_crop_left(u.get_crop_left()); }
+        if s.get_crop_right() != u.get_crop_right() { s.set_crop_right(u.get_crop_right()); }
+        if s.get_audio_pc_active() != u.get_audio_pc_active() { s.set_audio_pc_active(u.get_audio_pc_active()); }
+        if s.get_audio_muted() != u.get_audio_muted() { s.set_audio_muted(u.get_audio_muted()); }
+        if s.get_bt_audio_active() != u.get_bt_audio_active() { s.set_bt_audio_active(u.get_bt_audio_active()); }
+        if s.get_audio_live_state() != u.get_audio_live_state() { s.set_audio_live_state(u.get_audio_live_state()); }
+        if s.get_airplay_volume() != u.get_airplay_volume() { s.set_airplay_volume(u.get_airplay_volume()); }
+        if s.get_airplay_buffer() != u.get_airplay_buffer() { s.set_airplay_buffer(u.get_airplay_buffer()); }
+        if s.get_airplay_lip_sync() != u.get_airplay_lip_sync() { s.set_airplay_lip_sync(u.get_airplay_lip_sync()); }
+        if s.get_airplay_audio_telemetry() != u.get_airplay_audio_telemetry() { s.set_airplay_audio_telemetry(u.get_airplay_audio_telemetry()); }
+        if s.get_audio_status_banner() != u.get_audio_status_banner() { s.set_audio_status_banner(u.get_audio_status_banner()); }
+        if s.get_trackpad_speed() != u.get_trackpad_speed() { s.set_trackpad_speed(u.get_trackpad_speed()); }
+        if s.get_keyboard_enabled() != u.get_keyboard_enabled() { s.set_keyboard_enabled(u.get_keyboard_enabled()); }
+        if s.get_cross_platform_shortcuts() != u.get_cross_platform_shortcuts() { s.set_cross_platform_shortcuts(u.get_cross_platform_shortcuts()); }
+        if s.get_paste_pc_clipboard() != u.get_paste_pc_clipboard() { s.set_paste_pc_clipboard(u.get_paste_pc_clipboard()); }
+        if s.get_shortcut_bridge_url() != u.get_shortcut_bridge_url() { s.set_shortcut_bridge_url(u.get_shortcut_bridge_url()); }
+        if s.get_clipboard_feedback() != u.get_clipboard_feedback() { s.set_clipboard_feedback(u.get_clipboard_feedback()); }
+        if s.get_transport_tab() != u.get_transport_tab() { s.set_transport_tab(u.get_transport_tab()); }
+        if s.get_wifi_status_text() != u.get_wifi_status_text() { s.set_wifi_status_text(u.get_wifi_status_text()); }
+        if s.get_stealth_active() != u.get_stealth_active() { s.set_stealth_active(u.get_stealth_active()); }
+        if s.get_pin_saved() != u.get_pin_saved() { s.set_pin_saved(u.get_pin_saved()); }
+        if !s.get_pin_editing() && s.get_unlock_pin_input() != u.get_unlock_pin_input() { s.set_unlock_pin_input(u.get_unlock_pin_input()); }
+        let u_diag = u.get_diagnostics();
+        let s_diag = s.get_diagnostics();
+        let diag_changed = u_diag.row_count() != s_diag.row_count()
+            || (0..u_diag.row_count()).any(|i| s_diag.row_data(i) != u_diag.row_data(i));
+        if diag_changed {
+            s.set_diagnostics(u_diag);
+        }
+        if s.get_auto_check_update() != u.get_auto_check_update() { s.set_auto_check_update(u.get_auto_check_update()); }
+        if s.get_update_channel() != u.get_update_channel() { s.set_update_channel(u.get_update_channel()); }
+        if s.get_update_available() != u.get_update_available() { s.set_update_available(u.get_update_available()); }
+        if s.get_latest_version() != u.get_latest_version() { s.set_latest_version(u.get_latest_version()); }
+        if s.get_diag_feedback_text() != u.get_diag_feedback_text() { s.set_diag_feedback_text(u.get_diag_feedback_text()); }
+        if s.get_diag_feedback_ok() != u.get_diag_feedback_ok() { s.set_diag_feedback_ok(u.get_diag_feedback_ok()); }
+        if s.get_fb_crop_state() != u.get_fb_crop_state() { s.set_fb_crop_state(u.get_fb_crop_state()); }
+        if s.get_fb_crop_text() != u.get_fb_crop_text() { s.set_fb_crop_text(u.get_fb_crop_text()); }
+        if s.get_fb_speed_state() != u.get_fb_speed_state() { s.set_fb_speed_state(u.get_fb_speed_state()); }
+        if s.get_fb_speed_text() != u.get_fb_speed_text() { s.set_fb_speed_text(u.get_fb_speed_text()); }
+        if s.get_fb_paste_state() != u.get_fb_paste_state() { s.set_fb_paste_state(u.get_fb_paste_state()); }
+        if s.get_fb_paste_text() != u.get_fb_paste_text() { s.set_fb_paste_text(u.get_fb_paste_text()); }
+        if s.get_fb_ocr_state() != u.get_fb_ocr_state() { s.set_fb_ocr_state(u.get_fb_ocr_state()); }
+        if s.get_fb_ocr_text() != u.get_fb_ocr_text() { s.set_fb_ocr_text(u.get_fb_ocr_text()); }
+        if s.get_fb_grab_state() != u.get_fb_grab_state() { s.set_fb_grab_state(u.get_fb_grab_state()); }
+        if s.get_fb_grab_text() != u.get_fb_grab_text() { s.set_fb_grab_text(u.get_fb_grab_text()); }
+        if s.get_fb_cache_state() != u.get_fb_cache_state() { s.set_fb_cache_state(u.get_fb_cache_state()); }
+        if s.get_fb_cache_text() != u.get_fb_cache_text() { s.set_fb_cache_text(u.get_fb_cache_text()); }
+        if s.get_fb_wake_state() != u.get_fb_wake_state() { s.set_fb_wake_state(u.get_fb_wake_state()); }
+        if s.get_fb_wake_text() != u.get_fb_wake_text() { s.set_fb_wake_text(u.get_fb_wake_text()); }
+        if s.get_fb_lock_state() != u.get_fb_lock_state() { s.set_fb_lock_state(u.get_fb_lock_state()); }
+        if s.get_fb_lock_text() != u.get_fb_lock_text() { s.set_fb_lock_text(u.get_fb_lock_text()); }
+        if s.get_fb_pin_state() != u.get_fb_pin_state() { s.set_fb_pin_state(u.get_fb_pin_state()); }
+        if s.get_fb_pin_text() != u.get_fb_pin_text() { s.set_fb_pin_text(u.get_fb_pin_text()); }
+        if s.get_fb_wipe_state() != u.get_fb_wipe_state() { s.set_fb_wipe_state(u.get_fb_wipe_state()); }
+        if s.get_fb_wipe_text() != u.get_fb_wipe_text() { s.set_fb_wipe_text(u.get_fb_wipe_text()); }
+        if s.get_fb_diag_copy_state() != u.get_fb_diag_copy_state() { s.set_fb_diag_copy_state(u.get_fb_diag_copy_state()); }
+        if s.get_fb_diag_copy_text() != u.get_fb_diag_copy_text() { s.set_fb_diag_copy_text(u.get_fb_diag_copy_text()); }
+    }
+
+    // Create standalone owned Apple System Settings window (never resizes or alters the phone window)
+    let settings_ui: Option<SettingsWindow> = match SettingsWindow::new() {
+        Ok(sw) => {
+            sync_settings_from_main(&ui, &sw);
+            let uw_close = ui.as_weak();
+            let sub_close = subclass_state.clone();
+            let rt_close = input_router.clone();
+            let close_cb: Box<dyn Fn()> = Box::new(move || {
+                set_settings_win_visible(false);
+                rt_close.set_pin_editing(false);
+                sub_close.pin_editing.store(false, Ordering::SeqCst);
+                if let Some(u) = uw_close.upgrade() {
+                    u.set_pin_editing(false);
+                    u.set_drawer_open(false);
+                }
+            });
+            if sw.show().is_ok() && create_settings_win_host(host_hwnd, gpu.clone(), close_cb).is_ok() {
+                let uw = ui.as_weak();
+                macro_rules! fwd0 {
+                    ($s_cb:ident, $u_inv:ident) => {{
+                        let uw = uw.clone();
+                        sw.$s_cb(move || { if let Some(u) = uw.upgrade() { u.$u_inv(); } });
+                    }};
+                }
+                macro_rules! fwd1 {
+                    ($s_cb:ident, $u_inv:ident) => {{
+                        let uw = uw.clone();
+                        sw.$s_cb(move |a| { if let Some(u) = uw.upgrade() { u.$u_inv(a); } });
+                    }};
+                }
+                fwd0!(on_toggle_drawer, invoke_toggle_drawer);
+                fwd1!(on_set_theme, invoke_set_theme);
+                fwd1!(on_set_lang_en, invoke_set_lang_en);
+                fwd1!(on_set_fit_mode, invoke_set_fit_mode);
+                fwd1!(on_set_device_profile, invoke_set_device_profile);
+                fwd1!(on_set_stream_mode, invoke_set_stream_mode);
+                fwd1!(on_set_auto_rotate, invoke_set_auto_rotate);
+                fwd0!(on_reset_window_size, invoke_reset_window_size);
+                {
+                    let uw = uw.clone();
+                    let sw_w = sw.as_weak();
+                    sw.on_set_crop_edge(move |edge, val| {
+                        let v = val.clamp(0, 24);
+                        if let Some(s) = sw_w.upgrade() {
+                            match edge.as_str().trim() {
+                                "top" => s.set_crop_top(v),
+                                "bottom" => s.set_crop_bottom(v),
+                                "left" => s.set_crop_left(v),
+                                "right" => s.set_crop_right(v),
+                                _ => {}
+                            }
+                        }
+                        if let Some(u) = uw.upgrade() { u.invoke_set_crop_edge(edge, v); }
+                    });
+                }
+                fwd0!(on_reset_crop, invoke_reset_crop);
+                fwd0!(on_save_crop, invoke_save_crop);
+                fwd0!(on_toggle_audio_mute, invoke_toggle_audio_mute);
+                fwd1!(on_set_audio_routing, invoke_set_audio_routing);
+                {
+                    let uw = uw.clone();
+                    let sw_w = sw.as_weak();
+                    sw.on_set_airplay_volume(move |vol| {
+                        let v = vol.clamp(0, 100);
+                        if let Some(s) = sw_w.upgrade() {
+                            s.set_airplay_volume(v);
+                        }
+                        if let Some(u) = uw.upgrade() { u.invoke_set_airplay_volume(v); }
+                    });
+                }
+                fwd1!(on_set_airplay_buffer, invoke_set_airplay_buffer);
+                fwd1!(on_set_airplay_lip_sync, invoke_set_airplay_lip_sync);
+                fwd0!(on_pair_bluetooth_audio, invoke_pair_bluetooth_audio);
+                {
+                    let uw = uw.clone();
+                    let sw_w = sw.as_weak();
+                    sw.on_set_trackpad_speed(move |raw_spd| {
+                        let spd = clamp_trackpad_speed_pct(raw_spd);
+                        if let Some(s) = sw_w.upgrade() {
+                            s.set_trackpad_speed(spd);
+                        }
+                        if let Some(u) = uw.upgrade() { u.invoke_set_trackpad_speed(spd); }
+                    });
+                }
+                fwd0!(on_save_trackpad_speed, invoke_save_trackpad_speed);
+                fwd1!(on_set_cross_platform_shortcuts, invoke_set_cross_platform_shortcuts);
+                fwd1!(on_set_paste_pc_clipboard, invoke_set_paste_pc_clipboard);
+                fwd0!(on_paste_to_iphone, invoke_paste_to_iphone);
+                fwd0!(on_copy_ocr_text, invoke_copy_ocr_text);
+                fwd0!(on_grab_link_action, invoke_grab_link_action);
+                fwd0!(on_toggle_onscreen_keyboard, invoke_toggle_onscreen_keyboard);
+                fwd0!(on_clear_ocr_cache, invoke_clear_ocr_cache);
+                fwd0!(on_copy_shortcut_url, invoke_copy_shortcut_url);
+                fwd0!(on_open_icloud_shortcut, invoke_open_icloud_shortcut);
+                fwd0!(on_copy_siri_prompt, invoke_copy_siri_prompt);
+                fwd1!(on_set_transport, invoke_set_transport);
+                fwd0!(on_scan_wifi, invoke_scan_wifi);
+                fwd0!(on_pair_wifi, invoke_pair_wifi);
+                fwd0!(on_scan_devices, invoke_scan_devices);
+                fwd0!(on_start_mirror, invoke_start_mirror);
+                fwd0!(on_stop_mirror, invoke_stop_mirror);
+                fwd0!(on_hide_to_tray, invoke_hide_to_tray);
+                fwd0!(on_toggle_stealth, invoke_toggle_stealth);
+                fwd1!(on_pin_focus_changed, invoke_pin_focus_changed);
+                fwd1!(on_pin_text_edited, invoke_pin_text_edited);
+                fwd1!(on_save_unlock_pin, invoke_save_unlock_pin);
+                fwd0!(on_clear_unlock_pin, invoke_clear_unlock_pin);
+                fwd0!(on_wake_unlock, invoke_wake_unlock);
+                fwd0!(on_lock_screen, invoke_lock_screen);
+                fwd0!(on_wipe_privacy_data, invoke_wipe_privacy_data);
+                fwd1!(on_hardware_button, invoke_hardware_button);
+                fwd1!(on_set_auto_check_update, invoke_set_auto_check_update);
+                fwd1!(on_set_update_channel, invoke_set_update_channel);
+                fwd0!(on_refresh_diagnostics, invoke_refresh_diagnostics);
+                fwd0!(on_unlock_developer_mode, invoke_unlock_developer_mode);
+                fwd0!(on_repair_driver, invoke_repair_driver);
+                fwd0!(on_copy_diagnostic_log, invoke_copy_diagnostic_log);
+                fwd0!(on_check_updates, invoke_check_updates);
+                fwd0!(on_open_update_release, invoke_open_update_release);
+                fwd1!(on_open_external_url, invoke_open_external_url);
+                Some(sw)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
     };
 
     parent_hwnd_cell.set(host_hwnd);
@@ -4547,6 +7815,9 @@ pub fn run_native_ui(
             v_act.store(false, Ordering::SeqCst);
             record_ui_action("close_window", "", ui_weak.upgrade().as_ref());
             let hwnd = hwnd_cell.get();
+            set_settings_win_visible(false);
+            set_hover_bar_more_open(false);
+            set_hover_bar_visible(false);
             sync_active_dcomp_video_layer(None, 0.0, 0.0);
             if let Some(ref p) = *pipe_rc.borrow() {
                 p.set_visible(false);
@@ -4606,28 +7877,41 @@ pub fn run_native_ui(
                     let wa = query_work_area(hwnd);
                     let scale = query_hwnd_scale(hwnd);
                     let saved = saved_rc.borrow_mut().take();
-                    compute_fullscreen_exit_physical_rect(
-                        saved,
-                        wa,
-                        u.get_drawer_open(),
-                        u.get_is_landscape(),
-                        u.get_device_profile().as_str(),
-                        scale,
-                    )
+                    if let Some(rc) = saved.filter(|r| r.width() >= 180 && r.height() >= 180) {
+                        let sw = rc.width().min(wa.width() - 16).max(180);
+                        let sh = rc.height().min(wa.height() - 16).max(180);
+                        let sx = rc.left.clamp(wa.left, (wa.right - sw).max(wa.left));
+                        let sy = rc.top.clamp(wa.top, (wa.bottom - sh).max(wa.top));
+                        (sx, sy, sw, sh)
+                    } else {
+                        compute_fullscreen_exit_physical_rect(
+                            None,
+                            wa,
+                            false,
+                            u.get_is_landscape(),
+                            u.get_device_profile().as_str(),
+                            scale,
+                        )
+                    }
                 };
-                apply_dcomp_win11_thin_acrylic(hwnd, u.get_dark_mode(), next_fs);
-                let _ = atomic_resize_host_window(hwnd, tx, ty, tw.max(320) as u32, th.max(400) as u32);
-                apply_dcomp_win11_thin_acrylic(hwnd, u.get_dark_mode(), next_fs);
-                unsafe {
-                    let _ = (api.set_window_pos)(
-                        hwnd,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
+                let stay_chromeless = !next_fs && LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed);
+                if !stay_chromeless {
+                    apply_dcomp_win11_thin_acrylic(hwnd, u.get_dark_mode(), next_fs);
+                }
+                let _ = atomic_resize_host_window(hwnd, tx, ty, tw.max(180) as u32, th.max(180) as u32);
+                if !stay_chromeless {
+                    apply_dcomp_win11_thin_acrylic(hwnd, u.get_dark_mode(), next_fs);
+                    unsafe {
+                        let _ = (api.set_window_pos)(
+                            hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
                 }
             }
             if let Some(ref p) = *pipe_rc.borrow() {
@@ -4693,8 +7977,36 @@ pub fn run_native_ui(
         });
     }
 
-    // Drawer toggle (Windowed: atomic 1x resize + 180/150ms 60Hz slide; Fullscreen: 200ms 60Hz video offset glide)
+    // Standalone Apple System Settings toggle — NEVER resizes or alters the mirrored iPhone window!
     {
+        let ui_weak = ui.as_weak();
+        let sw_weak = settings_ui.as_ref().map(|s| s.as_weak());
+        let d_anim_t = drawer_anim_timer.clone();
+        let d_anim_s = drawer_anim_state.clone();
+        ui.on_toggle_drawer(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            d_anim_t.stop();
+            *d_anim_s.borrow_mut() = None;
+            let next_open = !is_settings_win_visible();
+            u.set_drawer_open(next_open);
+            u.set_drawer_animated_w(0.0);
+            u.set_drawer_slide_progress(0.0);
+            if next_open {
+                if let Some(ref sw_w) = sw_weak {
+                    if let Some(sw) = sw_w.upgrade() {
+                        sync_settings_from_main(&u, &sw);
+                    }
+                }
+            }
+            set_settings_win_visible(next_open);
+            if next_open {
+                flush_active_settings_ui_frame();
+            }
+            record_ui_action("toggle_drawer", &format!("drawerOpen={next_open}"), Some(&u));
+        });
+    }
+    #[allow(dead_code)]
+    if false {
         let ui_weak = ui.as_weak();
         let pipe_rc = pipeline.clone();
         let hwnd_cell = parent_hwnd_cell.clone();
@@ -5434,12 +8746,12 @@ pub fn run_native_ui(
                     }
                 } else {
                     let resp = inprocess_api(&st_t, &wd_t, "POST", "/api/system/install_hevc", "{}");
-                    let installed_now = serde_json::from_str(&resp)
+                    let installed_now = serde_json::from_str::<serde_json::Value>(&resp)
                         .ok()
                         .and_then(|v| v.get("installed").and_then(|b| b.as_bool()))
                         .unwrap_or(false);
                     if !installed_now {
-                        let launched = serde_json::from_str(&resp)
+                        let launched = serde_json::from_str::<serde_json::Value>(&resp)
                             .ok()
                             .and_then(|v| v.get("launchedInstaller").and_then(|b| b.as_bool()))
                             .unwrap_or(false);
@@ -5739,7 +9051,7 @@ pub fn run_native_ui(
                             let hwnd = hwnd_t.get();
                             if !u2.get_is_fullscreen() && hwnd != 0 {
                                 let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                                    u2.get_drawer_open(),
+                                    false,
                                     false,
                                     u2.get_device_profile().as_str(),
                                 );
@@ -5809,7 +9121,7 @@ pub fn run_native_ui(
                             let hwnd = hwnd_t.get();
                             if !u2.get_is_fullscreen() && hwnd != 0 {
                                 let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                                    u2.get_drawer_open(),
+                                    false,
                                     false,
                                     u2.get_device_profile().as_str(),
                                 );
@@ -5905,7 +9217,7 @@ pub fn run_native_ui(
             }
             if !u.get_is_fullscreen() && hwnd != 0 {
                 let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                    u.get_drawer_open(),
+                    false,
                     next_land,
                     u.get_device_profile().as_str(),
                 );
@@ -6048,16 +9360,22 @@ pub fn run_native_ui(
         ui.on_set_airplay_volume(move |vol| {
             let v = vol.clamp(0, 100);
             if let Some(u) = ui_weak.upgrade() {
+                if u.get_airplay_volume() == v {
+                    return;
+                }
                 u.set_airplay_volume(v);
             }
-            let body = format!(r#"{{"volume":{v}}}"#);
-            let settings_body = format!(r#"{{"audioVolume":{v}}}"#);
-            let st_t = st_c.clone();
-            let wd_t = wd_c.clone();
-            std::thread::spawn(move || {
-                let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/audio/airplay-config", &body);
-                let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/settings", &settings_body);
-            });
+            let _ = iphone_link_apple::airplay::apply_live_audio_config(
+                Some(v as u32),
+                None,
+                None,
+                None,
+            );
+            schedule_debounced_slider_settings_persist(
+                &st_c,
+                &wd_c,
+                format!(r#"{{"audioVolume":{v}}}"#),
+            );
         });
     }
     {
@@ -6187,7 +9505,7 @@ pub fn run_native_ui(
             let hwnd = hwnd_cell.get();
             if !u.get_is_fullscreen() && hwnd != 0 {
                 let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                    u.get_drawer_open(),
+                    false,
                     next_land,
                     u.get_device_profile().as_str(),
                 );
@@ -6223,7 +9541,7 @@ pub fn run_native_ui(
                 let hwnd = hwnd_cell.get();
                 if !u.get_is_fullscreen() && hwnd != 0 {
                     let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                        u.get_drawer_open(),
+                        false,
                         u.get_is_landscape(),
                         prof,
                     );
@@ -6256,12 +9574,14 @@ pub fn run_native_ui(
             let hwnd = hwnd_cell.get();
             if hwnd != 0 {
                 let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                    u.get_drawer_open(),
+                    false,
                     u.get_is_landscape(),
                     u.get_device_profile().as_str(),
                 );
                 resize_window_preserve_origin(hwnd, lw, lh);
-                apply_dcomp_win11_thin_acrylic(hwnd, u.get_dark_mode(), false);
+                if !LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed) {
+                    apply_dcomp_win11_thin_acrylic(hwnd, u.get_dark_mode(), false);
+                }
             }
             if let Some(ref p) = *pipe_rc.borrow() {
                 let _ = sync_dcomp_video_layout(hwnd, &u, p, &rect_sh, None);
@@ -6327,14 +9647,11 @@ pub fn run_native_ui(
             if let Some(ref p) = *pipe_rc.borrow() {
                 p.set_crop(ct, cb, cl, cr);
             }
-            let body = format!(
-                r#"{{"crop":{{"top":{ct},"bottom":{cb},"left":{cl},"right":{cr}}}}}"#
+            schedule_debounced_slider_settings_persist(
+                &st_c,
+                &wd_c,
+                format!(r#"{{"crop":{{"top":{ct},"bottom":{cb},"left":{cl},"right":{cr}}}}}"#),
             );
-            let st_t = st_c.clone();
-            let wd_t = wd_c.clone();
-            std::thread::spawn(move || {
-                let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/settings", &body);
-            });
         });
     }
     {
@@ -6506,15 +9823,17 @@ pub fn run_native_ui(
         ui.on_set_trackpad_speed(move |raw_spd| {
             let spd = clamp_trackpad_speed_pct(raw_spd);
             if let Some(u) = ui_weak.upgrade() {
+                if u.get_trackpad_speed() == spd {
+                    return;
+                }
                 u.set_trackpad_speed(spd);
             }
             router_c.update_config(|c| c.trackpad_speed_pct = spd as u32);
-            let body = format!(r#"{{"trackpadSpeed":{spd}}}"#);
-            let st_t = st_c.clone();
-            let wd_t = wd_c.clone();
-            std::thread::spawn(move || {
-                let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/settings", &body);
-            });
+            schedule_debounced_slider_settings_persist(
+                &st_c,
+                &wd_c,
+                format!(r#"{{"trackpadSpeed":{spd}}}"#),
+            );
         });
     }
     {
@@ -6622,6 +9941,40 @@ pub fn run_native_ui(
             let wd_t = wd_c.clone();
             let ui_w2 = ui_weak.clone();
             std::thread::spawn(move || {
+                if iphone_link_apple::physical_stream::is_physical_pasteboard_active() {
+                    if sync_pc_clipboard_to_iphone().is_ok() {
+                        LAST_SYNCED_WIN_CLIP_SEQ.store(
+                            crate::ocr_engine::get_clipboard_sequence_number(),
+                            Ordering::SeqCst,
+                        );
+                        std::thread::sleep(Duration::from_millis(25));
+                        let ok = send_ios_cmd_v();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = ui_w2.upgrade() {
+                                u.set_fb_paste_state(if ok { 2 } else { 3 });
+                                u.set_fb_paste_text(SharedString::from(if ok {
+                                    if lang_en { "✓ Pasted" } else { "✓ Ditempel" }
+                                } else if lang_en {
+                                    "✗ Failed"
+                                } else {
+                                    "✗ Gagal"
+                                }));
+                                u.set_clipboard_feedback(SharedString::from(if ok {
+                                    if lang_en { "Clipboard pasted to iPhone" } else { "Clipboard ditempel ke iPhone" }
+                                } else if lang_en {
+                                    "Clipboard paste failed"
+                                } else {
+                                    "Tempel clipboard gagal"
+                                }));
+                                schedule_fb_reset(ui_w2, |u2| {
+                                    u2.set_fb_paste_state(0);
+                                    u2.set_fb_paste_text(SharedString::from(""));
+                                });
+                            }
+                        });
+                        return;
+                    }
+                }
                 let clip_txt = crate::ocr_engine::read_win32_clipboard().unwrap_or_default();
                 let resp = if clip_txt.is_empty() {
                     inprocess_api(&st_t, &wd_t, "POST", "/api/keyboard/shortcut", r#"{"action":"paste"}"#)
@@ -6923,11 +10276,12 @@ pub fn run_native_ui(
         let wd_c = web_dir.clone();
         let router_c = input_router.clone();
         ui.on_wake_unlock(move || {
-            let (lang_en, ui_pin) = ui_weak
+            let (lang_en, ui_pin, rot_deg) = ui_weak
                 .upgrade()
                 .map(|u| {
                     let pin = u.get_unlock_pin_input().to_string();
                     let has_pin_digits = pin.chars().any(|c| c.is_ascii_digit());
+                    let rot = u.get_rotation_deg().clamp(0, 359) as u16;
                     u.set_fb_wake_state(1);
                     u.set_fb_wake_text(SharedString::from(if u.get_lang_en() {
                         "Waking..."
@@ -6935,21 +10289,174 @@ pub fn run_native_ui(
                         "Memproses..."
                     }));
                     record_ui_action("wake_unlock", &format!("hasPin={has_pin_digits}"), Some(&u));
-                    (u.get_lang_en(), pin)
+                    (u.get_lang_en(), pin, rot)
                 })
-                .unwrap_or((false, String::new()));
+                .unwrap_or((false, String::new(), 0));
             let st_t = st_c.clone();
-            let wd_t = wd_c.clone();
+            let _wd_t = wd_c.clone();
             let rt_t = router_c.clone();
             let ui_w2 = ui_weak.clone();
+            show_mirror_toast(
+                ui_w2.clone(),
+                if lang_en {
+                    "Waking & unlocking iPhone...".into()
+                } else {
+                    "Membuka kunci iPhone...".into()
+                },
+                0,
+            );
             std::thread::spawn(move || {
-                let (ok, hid_live, dispatched, _unlocked, _resp) =
-                    execute_wake_unlock_action(&st_t, &wd_t, &rt_t, &ui_pin);
+                rt_t.cancel_active_touch();
+                let hid_live = iphone_link_apple::hid::is_physical_hid_active();
+                let was_intentionally_locked = if let Ok(mut st) = st_t.lock() {
+                    let prev = st.intentionally_locked;
+                    st.intentionally_locked = false;
+                    prev
+                } else {
+                    false
+                };
+                let mut dispatched = false;
+                if hid_live {
+                    let inspect_frame = || {
+                        capture_live_rgba_for_ocr(480, 1040).map(|(rgba, w, h)| {
+                            if is_secure_passcode_blackout(&rgba, w, h) {
+                                (LockScreenPhase::UnlockedOrOther, None, true)
+                            } else {
+                                let lines = crate::ocr_engine::recognize_rgba_with_winrt_ocr(
+                                    &rgba,
+                                    w as usize,
+                                    h as usize,
+                                );
+                                if lines.is_empty() {
+                                    (LockScreenPhase::UnlockedOrOther, None, false)
+                                } else {
+                                    let (ph, _, fbox) =
+                                        classify_lock_screen_ocr(&lines, w as f64, h as f64);
+                                    (ph, fbox, false)
+                                }
+                            }
+                        })
+                    };
+                    // Inspect live frame first so Alt+U NEVER double-presses Consumer Home
+                    // (pressing Home while Face ID is scanning or Passcode is open cancels back to Lock Screen).
+                    let pre_state = inspect_frame();
+                    match pre_state {
+                        Some((LockScreenPhase::PasscodeReady, _, false)) => {
+                            // Visible Passcode screen is already open: go straight to autofill.
+                            dispatched = true;
+                        }
+                        Some((LockScreenPhase::FaceIdScanning, fbox, false)) => {
+                            // Face ID is already scanning: nudge straight to Passcode without Home.
+                            nudge_face_id_to_passcode(fbox, rot_deg);
+                            dispatched = true;
+                        }
+                        Some((LockScreenPhase::LockScreenClock, _, false)) => {
+                            // Screen is already awake on Lock Screen: single bottom-edge swipe up starts Face ID/Passcode.
+                            let swipe = iphone_link_apple::hid::generate_lockscreen_swipe_steps();
+                            dispatched =
+                                iphone_link_apple::hid::dispatch_physical_touch_steps(&swipe);
+                        }
+                        Some((_, _, true)) if !was_intentionally_locked => {
+                            // Black frame when not explicitly locked: could be asleep OR DRM-blacked-out Passcode.
+                            // Send Spacebar first (wakes sleeping Lock Screen without dismissing an open Passcode sheet).
+                            nudge_face_id_to_passcode(None, rot_deg);
+                            iphone_link_apple::mirror::request_live_pli();
+                            std::thread::sleep(Duration::from_millis(480));
+                            match inspect_frame() {
+                                Some((LockScreenPhase::LockScreenClock, _, false)) => {
+                                    let swipe =
+                                        iphone_link_apple::hid::generate_lockscreen_swipe_steps();
+                                    dispatched =
+                                        iphone_link_apple::hid::dispatch_physical_touch_steps(
+                                            &swipe,
+                                        );
+                                }
+                                Some((LockScreenPhase::FaceIdScanning, fbox, false)) => {
+                                    nudge_face_id_to_passcode(fbox, rot_deg);
+                                    dispatched = true;
+                                }
+                                Some((LockScreenPhase::PasscodeReady, _, false)) => {
+                                    dispatched = true;
+                                }
+                                _ => {
+                                    // Still black: either deep sleep (needs Consumer Home) or already DRM Passcode.
+                                    // Wake once only if screen stayed dark, then let autofill check blackout.
+                                    let wake_ok =
+                                        iphone_link_apple::hid::dispatch_physical_button_name(
+                                            "home", "press",
+                                        )
+                                        .unwrap_or(false);
+                                    std::thread::sleep(Duration::from_millis(550));
+                                    if matches!(
+                                        inspect_frame(),
+                                        Some((LockScreenPhase::LockScreenClock, _, false))
+                                    ) {
+                                        let swipe = iphone_link_apple::hid::generate_lockscreen_swipe_steps();
+                                        let _ = iphone_link_apple::hid::dispatch_physical_touch_steps(&swipe);
+                                    }
+                                    dispatched = wake_ok;
+                                }
+                            }
+                        }
+                        _ => {
+                            // Screen is sleeping (after Alt+L) or unknown: wake ONCE with Consumer Home, settle, then swipe up ONCE.
+                            let wake_ok = iphone_link_apple::hid::dispatch_physical_button_name(
+                                "home", "press",
+                            )
+                            .unwrap_or(false);
+                            std::thread::sleep(Duration::from_millis(600));
+                            let swipe = iphone_link_apple::hid::generate_lockscreen_swipe_steps();
+                            let swipe_ok =
+                                iphone_link_apple::hid::dispatch_physical_touch_steps(&swipe);
+                            dispatched = wake_ok && swipe_ok;
+                        }
+                    }
+                    iphone_link_apple::mirror::request_live_pli();
+                }
+                let verified = hid_live && dispatched;
+                let effective_pin: String = {
+                    let from_ui: String = ui_pin.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if !from_ui.is_empty() {
+                        from_ui
+                    } else {
+                        server_v4::get_hydrated_unlock_pin().unwrap_or_default()
+                    }
+                };
+                let has_pin = !effective_pin.is_empty();
+                if verified {
+                    spawn_smart_passcode_autofill(
+                        ui_w2.clone(),
+                        rot_deg,
+                        true,
+                        true,
+                        Some(effective_pin),
+                    );
+                }
+                show_mirror_toast(
+                    ui_w2.clone(),
+                    if verified && !has_pin {
+                        if lang_en {
+                            "No passcode saved. Set PIN in Settings.".into()
+                        } else {
+                            "PIN belum disimpan. Atur PIN di Pengaturan.".into()
+                        }
+                    } else if verified {
+                        if lang_en { "iPhone waking...".into() } else { "Membuka iPhone...".into() }
+                    } else if !hid_live {
+                        if lang_en { "Start mirroring first".into() } else { "Mulai mirroring dulu".into() }
+                    } else if lang_en {
+                        "Wake/unlock failed".into()
+                    } else {
+                        "Gagal membuka kunci".into()
+                    },
+                    if verified && !has_pin { 3600 } else { 2400 },
+                );
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = ui_w2.upgrade() {
-                        let verified = ok && hid_live && dispatched;
                         u.set_fb_wake_state(if verified { 2 } else { 3 });
-                        u.set_fb_wake_text(SharedString::from(if verified {
+                        u.set_fb_wake_text(SharedString::from(if verified && !has_pin {
+                            if lang_en { "No PIN saved" } else { "PIN kosong" }
+                        } else if verified {
                             if lang_en { "✓ Unlocked" } else { "✓ Dibuka" }
                         } else if !hid_live {
                             if lang_en { "✗ Need Mirror" } else { "✗ Perlu Mirror" }
@@ -6998,15 +10505,40 @@ pub fn run_native_ui(
             let wd_t = wd_c.clone();
             let rt_t = router_c.clone();
             let ui_w2 = ui_weak.clone();
+            show_mirror_toast(
+                ui_w2.clone(),
+                if lang_en {
+                    "Locking iPhone...".into()
+                } else {
+                    "Mengunci iPhone...".into()
+                },
+                0,
+            );
             std::thread::spawn(move || {
                 let (ok, hid_live, dispatched, stealth_restored, _resp) =
                     execute_lock_screen_action(&st_t, &wd_t, &rt_t);
+                let verified = ok && hid_live && dispatched;
+                if verified {
+                    arm_passive_passcode_watcher(ui_w2.clone(), 0);
+                }
+                show_mirror_toast(
+                    ui_w2.clone(),
+                    if verified {
+                        if lang_en { "iPhone locked".into() } else { "iPhone terkunci".into() }
+                    } else if !hid_live {
+                        if lang_en { "Start mirroring first".into() } else { "Mulai mirroring dulu".into() }
+                    } else if lang_en {
+                        "Lock failed".into()
+                    } else {
+                        "Gagal mengunci".into()
+                    },
+                    2200,
+                );
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = ui_w2.upgrade() {
                         if stealth_restored {
                             u.set_stealth_active(false);
                         }
-                        let verified = ok && hid_live && dispatched;
                         u.set_fb_lock_state(if verified { 2 } else { 3 });
                         u.set_fb_lock_text(SharedString::from(if verified {
                             if lang_en { "✓ Locked" } else { "✓ Terkunci" }
@@ -7085,6 +10617,10 @@ pub fn run_native_ui(
                         } else {
                             "✓ Tersimpan"
                         }));
+                        if iphone_link_apple::hid::is_physical_hid_active() {
+                            let rot = u.get_rotation_deg().clamp(0, 359) as u16;
+                            arm_passive_passcode_watcher(ui_weak.clone(), rot);
+                        }
                     }
                     Err(_) => {
                         u.set_fb_pin_state(3);
@@ -7657,6 +11193,10 @@ pub fn run_native_ui(
         let last_err_refresh_rc: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let prev_phase_err_rc = Rc::new(Cell::new(false));
         let logo_scale_sync = last_logo_scale_bits.clone();
+        let hover_bar_weak = hover_bar_ui.as_ref().map(|b| b.as_weak());
+        let settings_win_weak = settings_ui.as_ref().map(|s| s.as_weak());
+        let hover_bar_last_active: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+        let cap_sync = pointer_captured_hook.clone();
         let loopback_only_sync = std::env::var("IPHONE_LINK_TEST_LOOPBACK_ONLY")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
         ui_sync_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
@@ -7667,6 +11207,70 @@ pub fn run_native_ui(
                 &logo_scale_sync,
             );
             let hwnd = hwnd_cell.get();
+
+            // Sync standalone Apple System Settings window when open (~240ms throttle, dirty-checked)
+            if is_settings_win_visible() && (tick_c.get() % 6 == 0) {
+                if let Some(ref sw_w) = settings_win_weak {
+                    if let Some(sw) = sw_w.upgrade() {
+                        sync_settings_from_main(&u, &sw);
+                        flush_active_settings_ui_frame();
+                    }
+                }
+            }
+
+            // Sync floating Apple HIG Hover Bar visibility, hysteresis, and properties
+            if let Some(ref hb_w) = hover_bar_weak {
+                if let Some(hb) = hb_w.upgrade() {
+                    let want_dark = u.get_dark_mode();
+                    let want_en = u.get_lang_en();
+                    let want_muted = u.get_audio_muted();
+                    let want_audio_live = u.get_audio_live_active();
+                    let want_audio_state = u.get_audio_live_state();
+                    let want_drawer = u.get_drawer_open();
+                    let mut bar_dirty = false;
+                    if hb.get_dark_mode() != want_dark { hb.set_dark_mode(want_dark); bar_dirty = true; }
+                    if hb.get_lang_en() != want_en { hb.set_lang_en(want_en); bar_dirty = true; }
+                    if hb.get_audio_muted() != want_muted { hb.set_audio_muted(want_muted); bar_dirty = true; }
+                    if hb.get_audio_live_active() != want_audio_live { hb.set_audio_live_active(want_audio_live); bar_dirty = true; }
+                    if hb.get_audio_live_state() != want_audio_state { hb.set_audio_live_state(want_audio_state); bar_dirty = true; }
+                    if hb.get_drawer_open() != want_drawer { hb.set_drawer_open(want_drawer); bar_dirty = true; }
+
+                    let chromeless_now = LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed);
+                    if !chromeless_now {
+                        if is_hover_bar_visible() {
+                            hb.set_more_open(false);
+                            set_hover_bar_more_open(false);
+                            set_hover_bar_visible(false);
+                            LIVE_TOP_BAR_HOVERED.store(false, Ordering::SeqCst);
+                        }
+                        hover_bar_last_active.set(None);
+                    } else {
+                        let (in_bar, in_top) = is_cursor_in_hover_bar_or_top_trigger(hwnd, 28.0);
+                        let keep_open = !cap_sync.load(Ordering::Relaxed)
+                            && (in_bar || in_top || is_hover_bar_dragging() || hb.get_more_open());
+                        if keep_open {
+                            hover_bar_last_active.set(Some(Instant::now()));
+                            if !is_hover_bar_visible() && in_top {
+                                LIVE_TOP_BAR_HOVERED.store(true, Ordering::SeqCst);
+                                set_hover_bar_visible(true);
+                            }
+                        } else if is_hover_bar_visible() {
+                            let expired = hover_bar_last_active
+                                .get()
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(180));
+                            if expired {
+                                hb.set_more_open(false);
+                                set_hover_bar_more_open(false);
+                                set_hover_bar_visible(false);
+                                LIVE_TOP_BAR_HOVERED.store(false, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    if bar_dirty && is_hover_bar_visible() {
+                        flush_active_hover_bar_ui_frame();
+                    }
+                }
+            }
             let ap_native_land_now = mirror::is_airplay_active()
                 && pipe_rc
                     .borrow()
@@ -7704,20 +11308,27 @@ pub fn run_native_ui(
                 let (expected_rect, rect_drifted) = {
                     let prev_r = rect_sh.lock().ok().map(|g| *g);
                     let (vw, vh) = dims_sh.lock().map(|g| *g).unwrap_or((0, 0));
-                    compute_fullscreen_landscape_resync_rect(
-                        prev_r,
+                    let chromeless_now = LIVE_CHROMELESS_MIRROR.load(Ordering::Relaxed);
+                    let prof = u.get_device_profile().to_string();
+                    let expected = compute_chromeless_active_video_rect(
                         live_cw,
                         live_ch,
                         live_scale,
-                        u.get_drawer_open(),
+                        0.0,
                         u.get_is_fullscreen(),
                         u.get_is_landscape(),
+                        chromeless_now,
                         vw,
                         vh,
                         u.get_rotation_deg().clamp(0, 359) as u16,
                         fit_mode_to_enum(&u.get_fit_mode().to_string()),
                         mirror::is_airplay_active(),
-                    )
+                        &prof,
+                    );
+                    let drifted = prev_r
+                        .map(|p| (p.x, p.y, p.width, p.height) != (expected.x, expected.y, expected.width, expected.height))
+                        .unwrap_or(true);
+                    (expected, drifted)
                 };
                 if rect_drifted && expected_rect.width >= 16 && expected_rect.height >= 16 {
                     if let Some(ref p) = *pipe_rc.borrow() {
@@ -7734,6 +11345,30 @@ pub fn run_native_ui(
                     GlobalShortcutAction::ToggleKeyboard => u.invoke_toggle_onscreen_keyboard(),
                     GlobalShortcutAction::CopyOcr => u.invoke_copy_ocr_text(),
                     GlobalShortcutAction::PastePcText => u.invoke_paste_to_iphone(),
+                    GlobalShortcutAction::SmartPaste => {
+                        let paste_pc = u.get_paste_pc_clipboard();
+                        if iphone_link_apple::physical_stream::is_physical_pasteboard_active() {
+                            std::thread::spawn(move || {
+                                if paste_pc {
+                                    let cur_seq = crate::ocr_engine::get_clipboard_sequence_number();
+                                    if cur_seq != LAST_PUSHED_TO_IPHONE_SEQ.load(Ordering::Relaxed) {
+                                        if sync_pc_clipboard_to_iphone().is_ok() {
+                                            LAST_SYNCED_WIN_CLIP_SEQ.store(cur_seq, Ordering::SeqCst);
+                                            LAST_PUSHED_TO_IPHONE_SEQ.store(cur_seq, Ordering::SeqCst);
+                                            std::thread::sleep(Duration::from_millis(30));
+                                        }
+                                    }
+                                }
+                                let _ = send_ios_cmd_v();
+                            });
+                        } else if paste_pc {
+                            u.invoke_paste_to_iphone();
+                        } else {
+                            std::thread::spawn(move || {
+                                let _ = send_ios_cmd_v();
+                            });
+                        }
+                    }
                     GlobalShortcutAction::GrabLink => u.invoke_grab_link_action(),
                     GlobalShortcutAction::ClearCache => u.invoke_clear_ocr_cache(),
                     GlobalShortcutAction::ToggleLandscape => u.invoke_toggle_landscape(),
@@ -7789,6 +11424,70 @@ pub fn run_native_ui(
                 .is_fullscreen
                 .store(u.get_is_fullscreen(), Ordering::Relaxed);
 
+            // Real-time bidirectional iPhone <-> PC clipboard sync via CoreDevice pasteboardservice
+            if iphone_link_apple::physical_stream::is_physical_pasteboard_active()
+                && sub_st.phase_running.load(Ordering::Relaxed)
+            {
+                if !PASTEBOARD_SESSION_SYNCED.swap(true, Ordering::SeqCst) {
+                    // Baseline current Windows clipboard seq on connect without overwriting iPhone clipboard
+                    let cur_seq = crate::ocr_engine::get_clipboard_sequence_number();
+                    LAST_SYNCED_WIN_CLIP_SEQ.store(cur_seq, Ordering::SeqCst);
+                }
+                let incoming = iphone_link_apple::physical_stream::take_pending_iphone_clipboard_updates();
+                for item in incoming {
+                    match item {
+                        iphone_link_apple::physical_stream::PasteboardIncoming::Text(txt) => {
+                            let wrote = crate::ocr_engine::write_win32_clipboard(&txt);
+                            iphone_link_apple::diag_log::record(
+                                "pasteboard",
+                                &format!("win_clip_write kind=text ok={wrote}"),
+                            );
+                            if wrote {
+                                let seq = crate::ocr_engine::get_clipboard_sequence_number();
+                                LAST_SYNCED_WIN_CLIP_SEQ.store(seq, Ordering::SeqCst);
+                                LAST_PUSHED_TO_IPHONE_SEQ.store(seq, Ordering::SeqCst);
+                            }
+                        }
+                        iphone_link_apple::physical_stream::PasteboardIncoming::Image { uti, bytes } => {
+                            let wrote = if uti == "public.png" {
+                                crate::ocr_engine::write_win32_clipboard_image_png(&bytes)
+                            } else if uti == "public.jpeg" {
+                                crate::ocr_engine::write_win32_clipboard_image_jpeg(&bytes)
+                            } else {
+                                false
+                            };
+                            iphone_link_apple::diag_log::record(
+                                "pasteboard",
+                                &format!("win_clip_write kind=image uti={uti} ok={wrote}"),
+                            );
+                            if wrote {
+                                let seq = crate::ocr_engine::get_clipboard_sequence_number();
+                                LAST_SYNCED_WIN_CLIP_SEQ.store(seq, Ordering::SeqCst);
+                                LAST_PUSHED_TO_IPHONE_SEQ.store(seq, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+                if tick_c.get() % 12 == 0 {
+                    let cur_seq = crate::ocr_engine::get_clipboard_sequence_number();
+                    let prev_seq = LAST_SYNCED_WIN_CLIP_SEQ.load(Ordering::Relaxed);
+                    if cur_seq != 0
+                        && cur_seq != prev_seq
+                        && !PC_CLIP_SYNC_INFLIGHT.swap(true, Ordering::SeqCst)
+                    {
+                        LAST_SYNCED_WIN_CLIP_SEQ.store(cur_seq, Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            if sync_pc_clipboard_to_iphone().is_ok() {
+                                LAST_PUSHED_TO_IPHONE_SEQ.store(cur_seq, Ordering::SeqCst);
+                            }
+                            PC_CLIP_SYNC_INFLIGHT.store(false, Ordering::SeqCst);
+                        });
+                    }
+                }
+            } else if PASTEBOARD_SESSION_SYNCED.load(Ordering::Relaxed) {
+                PASTEBOARD_SESSION_SYNCED.store(false, Ordering::SeqCst);
+            }
+
             let tick = tick_c.get();
             tick_c.set(tick.wrapping_add(1));
             let tel_dim_fast = pipe_rc
@@ -7818,7 +11517,7 @@ pub fn run_native_ui(
             }
 
             let screen_json = mirror::global_screen_status_json();
-            let Ok(sv) = serde_json::from_str(&screen_json) else {
+            let Ok(sv) = serde_json::from_str::<serde_json::Value>(&screen_json) else {
                 return;
             };
             let phase = sv.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
@@ -8264,6 +11963,10 @@ pub fn run_native_ui(
                     && !u.get_first_frame_ready()
                 {
                     just_revealed = true;
+                    arm_passive_passcode_watcher(
+                        ui_weak.clone(),
+                        u.get_rotation_deg().clamp(0, 359) as u16,
+                    );
                     let blur_opt = capture_blurred_reveal_rgba(p);
                     if let Some((rgba, tw, th)) = blur_opt {
                         let img = blurred_rgba_to_image(&rgba, tw, th);
@@ -8369,7 +12072,7 @@ pub fn run_native_ui(
                             p.set_window_landscape(want_land);
                             if !u.get_is_fullscreen() && hwnd != 0 {
                                 let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                                    u.get_drawer_open(),
+                                    false,
                                     want_land,
                                     u.get_device_profile().as_str(),
                                 );
@@ -8391,7 +12094,7 @@ pub fn run_native_ui(
                     p.set_rotation(0);
                     if !u.get_is_fullscreen() && hwnd != 0 {
                         let (lw, lh) = compute_native_window_target_logical_size_for_profile(
-                            u.get_drawer_open(),
+                            false,
                             false,
                             u.get_device_profile().as_str(),
                         );
@@ -8519,6 +12222,14 @@ pub fn run_native_ui(
         p.shutdown();
     }
     let _ = ui.hide();
+    if let Some(sw) = settings_ui {
+        let _ = sw.hide();
+    }
+    if let Some(hb) = hover_bar_ui {
+        let _ = hb.hide();
+    }
+    shutdown_active_settings_win();
+    shutdown_active_hover_bar();
     shutdown_active_dcomp_host();
     std::thread::spawn(|| {
         let _ = mirror::global_stop_screen();
@@ -8718,10 +12429,15 @@ pub fn run_native_ui_selftest() -> i32 {
 
     let hooks = DcompHostHooks {
         is_fullscreen: Box::new(|| false),
+        is_chromeless_mirror: Box::new(|| false),
+        get_aspect_lock: Box::new(|| None),
+        on_hover_change: Box::new(|_inside, _cx, _cy| {}),
         on_nchittest: Box::new(|_cx, _cy, _cw, _ch, _scale| 1),
         on_pointer_event: Box::new(|_msg, _cx, _cy| false),
         on_wheel_event: Box::new(|_cx, _cy, _delta, _horiz| false),
         on_key_event: Box::new(|_msg, _wp, _lp| false),
+        on_drag_hover: Box::new(|_ev| false),
+        on_content_dropped: Box::new(|_payload, _drop_pt| {}),
         on_resized: {
             let ui_r_w = ui.as_weak();
             let rect_c = active_rect_shared.clone();
@@ -10314,7 +14030,7 @@ pub fn run_native_ui_selftest() -> i32 {
                                 && resolve_topbar_status_pill_text("starting", "waiting_airplay", "wifi", true, false) == "AirPlay Siap"
                                 && resolve_topbar_status_pill_text("starting", "waiting_airplay", "wifi", true, true) == "AirPlay Ready";
                             let trace_valid_json =
-                                serde_json::from_str(
+                                serde_json::from_str::<serde_json::Value>(
                                     &airplay::get_airplay_trace_json(),
                                 )
                                 .is_ok();

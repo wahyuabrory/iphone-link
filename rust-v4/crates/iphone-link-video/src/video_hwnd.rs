@@ -1785,7 +1785,7 @@ impl LiveVideoProcessor {
 pub const MAX_EDGE_PAD_PX: u32 = 96;
 pub const EDGE_PAD_STRIP_SAMPLES: u32 = 64;
 pub const EDGE_PAD_BLACK_THRESHOLD: u8 = 8;
-pub const EDGE_PAD_STEP_CONTENT_LUMA: u8 = 24;
+pub const EDGE_PAD_STEP_CONTENT_LUMA: u8 = 14;
 pub const EDGE_PAD_INTERIOR_BAND_PX: u32 = 8;
 
 #[inline]
@@ -1985,7 +1985,7 @@ impl HevcEdgePadDetector {
         if self.probe_budget_remaining > 0 {
             return true;
         }
-        if self.committed_pad == (0, 0)
+        if (self.committed_pad.0 == 0 || self.committed_pad.1 == 0)
             && self
                 .last_periodic_probe_at
                 .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(1))

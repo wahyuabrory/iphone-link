@@ -670,6 +670,8 @@ impl LiveVideoPipeline {
                 let mut trace_idrs_total: u64 = 0;
                 let mut watchdog = AirplayStallWatchdog::new();
                 let mut wd_clock = d_clock_origin;
+                let mut hevc_zero_emit_streak: u32 = 0;
+                let mut hevc_last_pli_at: Option<Instant> = None;
                 let mut last_gen = mirror::current_live_session_gen();
                 let mut seen_decode_epoch = d_epoch.load(Ordering::Relaxed);
 
@@ -684,6 +686,8 @@ impl LiveVideoPipeline {
                         active_kind = None;
                         active_avcc = None;
                         consecutive_fatal_hr = 0;
+                        hevc_zero_emit_streak = 0;
+                        hevc_last_pli_at = None;
                         d_pad.store(0, Ordering::Release);
                         if let Ok(mut ap) = d_mft_ap.lock() {
                             *ap = None;
@@ -720,6 +724,8 @@ impl LiveVideoPipeline {
                             *st = (0, 0, 0, 0);
                         }
                         consecutive_fatal_hr = 0;
+                        hevc_zero_emit_streak = 0;
+                        hevc_last_pli_at = None;
                         trace_idrs_total = 0;
                         prev_dec_idrs = 0;
                         prev_dec_small_256_511 = 0;
@@ -745,6 +751,8 @@ impl LiveVideoPipeline {
                             active_kind = None;
                             active_avcc = None;
                             consecutive_fatal_hr = 0;
+                            hevc_zero_emit_streak = 0;
+                            hevc_last_pli_at = None;
                             prev_dec_idrs = 0;
                             prev_dec_small_256_511 = 0;
                             prev_dec_reconfigs = 0;
@@ -813,6 +821,9 @@ impl LiveVideoPipeline {
                                 }
                                 match LiveMfVideoDecoder::new(d_gpu.clone(), VideoCodecKind::Hevc) {
                                     Ok(dec) => {
+                                        airplay::set_trace_mf_low_latency_enabled(
+                                            dec.mf_low_latency_enabled(),
+                                        );
                                         active_dec = Some(dec);
                                         active_kind = Some(VideoCodecKind::Hevc);
                                         if let Ok(mut e) = d_codec_err.lock() {
@@ -822,6 +833,8 @@ impl LiveVideoPipeline {
                                             v.set_airplay_mode(false);
                                         }
                                         watchdog.reset();
+                                        hevc_zero_emit_streak = 0;
+                                        hevc_last_pli_at = None;
                                     }
                                     Err(err) => {
                                         d_hevc_failed.store(true, Ordering::Release);
@@ -856,6 +869,9 @@ impl LiveVideoPipeline {
                                 }
                                 match LiveMfVideoDecoder::new(d_gpu.clone(), VideoCodecKind::Hevc) {
                                     Ok(dec) => {
+                                        airplay::set_trace_mf_low_latency_enabled(
+                                            dec.mf_low_latency_enabled(),
+                                        );
                                         active_dec = Some(dec);
                                         active_kind = Some(VideoCodecKind::Hevc);
                                         if let Ok(mut e) = d_codec_err.lock() {
@@ -882,9 +898,11 @@ impl LiveVideoPipeline {
                                     }
                                 }
                             }
+                            let mut rebuild_hevc_dec = false;
                             if let Some(ref mut dec) = active_dec {
                                 d_fed.fetch_add(1, Ordering::Relaxed);
                                 d_trace_fed.fetch_add(1, Ordering::Relaxed);
+                                let mut emitted_now = 0u32;
                                 match dec.feed_access_unit(
                                     &annex_b,
                                     pts_us,
@@ -894,7 +912,9 @@ impl LiveVideoPipeline {
                                     &d_ring,
                                 ) {
                                     Ok(st) => {
+                                        emitted_now = st.frames_emitted;
                                         if st.frames_emitted > 0 {
+                                            hevc_zero_emit_streak = 0;
                                             let em = u64::from(st.frames_emitted);
                                             d_cnt.fetch_add(em, Ordering::Relaxed);
                                             d_trace_cnt.fetch_add(em, Ordering::Relaxed);
@@ -941,6 +961,40 @@ impl LiveVideoPipeline {
                                         d_lhr.store(hr, Ordering::Relaxed);
                                     }
                                 }
+                                // HEVC stall recovery: if MFT accepts inputs but stops emitting frames
+                                // (e.g. missing reference picture / DPB desync), request PLI promptly,
+                                // flush DPB on sustained stall, and rebuild MFT if still wedged.
+                                if emitted_now == 0 {
+                                    hevc_zero_emit_streak = hevc_zero_emit_streak.saturating_add(1);
+                                    if hevc_zero_emit_streak >= 60 {
+                                        iphone_link_apple::diag_log::record(
+                                            "hevc_recover",
+                                            &format!("action=rebuild_mft streak={hevc_zero_emit_streak}"),
+                                        );
+                                        rebuild_hevc_dec = true;
+                                    } else if hevc_zero_emit_streak >= 24
+                                        && hevc_zero_emit_streak % 24 == 0
+                                    {
+                                        iphone_link_apple::diag_log::record(
+                                            "hevc_recover",
+                                            &format!("action=flush_pli streak={hevc_zero_emit_streak}"),
+                                        );
+                                        dec.flush();
+                                        hevc_last_pli_at = Some(Instant::now());
+                                        mirror::request_live_pli();
+                                    } else if hevc_zero_emit_streak >= 10
+                                        && hevc_last_pli_at.is_none_or(|t| {
+                                            t.elapsed() >= Duration::from_millis(450)
+                                        })
+                                    {
+                                        iphone_link_apple::diag_log::record(
+                                            "hevc_recover",
+                                            &format!("action=request_pli streak={hevc_zero_emit_streak}"),
+                                        );
+                                        hevc_last_pli_at = Some(Instant::now());
+                                        mirror::request_live_pli();
+                                    }
+                                }
                                 sync_airplay_pipeline_trace(
                                     &d_q,
                                     &d_ring,
@@ -959,6 +1013,24 @@ impl LiveVideoPipeline {
                                     &d_exp_w,
                                     &d_exp_h,
                                 );
+                            }
+                            if rebuild_hevc_dec {
+                                if let Some(ref mut old) = active_dec {
+                                    old.clean_teardown();
+                                }
+                                active_dec = LiveMfVideoDecoder::new(
+                                    d_gpu.clone(),
+                                    VideoCodecKind::Hevc,
+                                )
+                                .ok();
+                                if let Some(ref fresh) = active_dec {
+                                    airplay::set_trace_mf_low_latency_enabled(
+                                        fresh.mf_low_latency_enabled(),
+                                    );
+                                }
+                                hevc_zero_emit_streak = 0;
+                                hevc_last_pli_at = Some(Instant::now());
+                                mirror::request_live_pli();
                             }
                         }
                         NativeVideoEvent::H264Avcc { avcc, .. } => {

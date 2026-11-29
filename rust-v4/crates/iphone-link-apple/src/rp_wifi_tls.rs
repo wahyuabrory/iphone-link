@@ -769,6 +769,93 @@ const TLS_RECORD_ALERT: u8 = 0x15;
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 const TLS_RECORD_APPDATA: u8 = 0x17;
 
+#[derive(Debug)]
+pub struct DirectStdTcp(pub std::net::TcpStream);
+
+impl AsyncRead for DirectStdTcp {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use std::io::Read;
+        let unfilled = buf.initialize_unfilled();
+        match (&self.0).read(unfilled) {
+            Ok(n) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                Poll::Pending
+            }
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl AsyncWrite for DirectStdTcp {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        use std::io::Write;
+        match (&self.0).write(buf) {
+            Ok(n) => Poll::Ready(Ok(n)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                Poll::Pending
+            }
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl TlsPskStream<TcpStream> {
+    /// Detaches the underlying TCP socket from Tokio's IOCP reactor into a direct non-blocking
+    /// `std::net::TcpStream` so `CdTunnelRouter`'s dedicated OS thread + `WSAPoll` reads/writes
+    /// immediately with zero IOCP readiness-bit stalls.
+    pub fn into_direct_std(self) -> io::Result<(TlsPskStream<DirectStdTcp>, Option<usize>)> {
+        let std_sock = self.inner.into_std()?;
+        let _ = std_sock.set_nonblocking(true);
+        let _ = std_sock.set_nodelay(true);
+        #[cfg(windows)]
+        let raw_fd = {
+            use std::os::windows::io::AsRawSocket;
+            Some(std_sock.as_raw_socket() as usize)
+        };
+        #[cfg(not(windows))]
+        let raw_fd: Option<usize> = None;
+        Ok((
+            TlsPskStream {
+                inner: DirectStdTcp(std_sock),
+                tx_key: self.tx_key,
+                rx_key: self.rx_key,
+                tx_iv: self.tx_iv,
+                rx_iv: self.rx_iv,
+                tx_seq: self.tx_seq,
+                rx_seq: self.rx_seq,
+                rx_cipher: self.rx_cipher,
+                rx_cipher_pos: self.rx_cipher_pos,
+                rx_plain: self.rx_plain,
+                rx_plain_pos: self.rx_plain_pos,
+                tx_cipher: self.tx_cipher,
+                tx_cipher_pos: self.tx_cipher_pos,
+                eof: self.eof,
+            },
+            raw_fd,
+        ))
+    }
+}
+
 pub struct TlsPskStream<S = TcpStream> {
     inner: S,
     tx_key: AesGcmKey,
@@ -1187,11 +1274,7 @@ impl<S> std::fmt::Debug for TlsPskStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsPskStream<S> {
-    fn set_stream_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.inner.set_stream_nonblocking(nonblocking)
-    }
-
-    fn poll_read(
+fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
@@ -1200,7 +1283,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsPskStream<S> {
         loop {
             if this.rx_plain_pos < this.rx_plain.len() {
                 let avail = this.rx_plain.len() - this.rx_plain_pos;
-                let take = buf.unfilled_mut().len().min(avail);
+                let take = buf.remaining().min(avail);
                 if take > 0 {
                     buf.put_slice(&this.rx_plain[this.rx_plain_pos..this.rx_plain_pos + take]);
                     this.rx_plain_pos += take;
@@ -1299,12 +1382,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsPskStream<S> {
 /// Non-blockingly drains incoming keepalive/event bytes from the Wi-Fi `RPPairing` control TCP
 /// socket so its kernel receive window stays open and the socket stays alive for hours.
 pub fn drain_rp_control_nonblocking(ctrl: &mut TcpStream) -> Result<usize, String> {
-    use std::io::Read;
-    let _ = ctrl.0.set_nonblocking(true);
     let mut total = 0usize;
     let mut buf = [0u8; 4096];
     for _ in 0..8 {
-        match ctrl.0.read(&mut buf) {
+        match ctrl.try_read(&mut buf) {
             Ok(0) => return Err("RPPairing control TCP peer closed (EOF)".into()),
             Ok(n) => total += n,
             Err(e)
@@ -3006,7 +3087,7 @@ pub async fn pair_usb_remotepairing_lockdown<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Ok(cl_plain) =
                     chacha20_poly1305_decrypt(&server_main_key, &nonce0, &cl_ct, &[])
                 {
-                    if let Ok(cl_json) = serde_json::from_slice(&cl_plain) {
+                    if let Ok(cl_json) = serde_json::from_slice::<serde_json::Value>(&cl_plain) {
                         if let Some(hk) = cl_json
                             .pointer("/response/_1/createRemoteUnlockKey/hostKey")
                             .and_then(|v| v.as_str())
@@ -3583,7 +3664,7 @@ async fn connect_real_rp_single(
         .ok_or_else(|| format!("createListener missing streamEncrypted: {cl_resp:?}"))?;
     let cl_ct = b64_decode(cl_b64).ok_or("createListener base64 invalid")?;
     let cl_plain = chacha20_poly1305_decrypt(&server_key, &nonce0, &cl_ct, &[])?;
-    let cl_json: Value = serde_json::from_slice(&cl_plain)
+    let cl_json: Value = serde_json::from_slice::<serde_json::Value>(&cl_plain)
         .map_err(|e| format!("createListener json parse: {e}"))?;
     let data_port = cl_json
         .pointer("/response/_1/createListener/port")
@@ -3613,8 +3694,7 @@ async fn connect_real_rp_single(
     .await
     .map_err(|_| "TLS 1.2 PSK handshake timeout".to_string())??;
 
-    let boxed: Box<dyn ReadWrite> = Box::new(tls_stream);
-    let cd = tokio::time::timeout(Duration::from_millis(3000), CdTunnel::handshake(boxed))
+    let cd = tokio::time::timeout(Duration::from_millis(3000), CdTunnel::handshake(tls_stream))
         .await
         .map_err(|_| "CDTunnel Wi-Fi handshake timeout".to_string())?
         .map_err(|e| format!("CDTunnel Wi-Fi handshake: {e}"))?;
@@ -3633,9 +3713,14 @@ async fn connect_real_rp_single(
         .parse()
         .map_err(|_| format!("invalid Wi-Fi server IPv6: {}", info.server_address))?;
 
+    let (direct_tls, direct_raw_fd) = cd
+        .into_inner()
+        .into_direct_std()
+        .map_err(|e| format!("CDTunnel direct nonblocking socket setup failed: {e}"))?;
+
     Ok(RealWifiCdTunnel {
-        stream: cd.into_inner(),
-        raw_data_socket,
+        stream: Box::new(direct_tls),
+        raw_data_socket: direct_raw_fd.or(raw_data_socket),
         client_ip,
         server_ip,
         rsd_port: info.server_rsd_port,
@@ -3750,7 +3835,7 @@ mod tests {
                     return Poll::Pending;
                 }
                 let chunk = if self.read_step % 4 == 0 { 3 } else { 1 };
-                let take = chunk.min(self.rx_wire.len()).min(buf.unfilled_mut().len());
+                let take = chunk.min(self.rx_wire.len()).min(buf.remaining());
                 let mut tmp = Vec::with_capacity(take);
                 for _ in 0..take {
                     if let Some(b) = self.rx_wire.pop_front() {

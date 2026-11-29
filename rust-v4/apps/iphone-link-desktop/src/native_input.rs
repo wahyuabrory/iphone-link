@@ -17,9 +17,10 @@ fn input_monotonic_ms() -> u64 {
 }
 
 use iphone_link_apple::hid::{
-    self, TouchStep, dispatch_physical_key_steps, dispatch_physical_key_usages,
-    dispatch_physical_touch, dispatch_physical_touch_steps, generate_ios_shortcut_steps,
-    generate_key_steps_for_char, pinch_zoom_frames, record_typed_char,
+    self, KeyStep, TouchStep, TouchscreenContact, dispatch_physical_key_steps_async,
+    dispatch_physical_multitouch_async, dispatch_physical_touch, dispatch_physical_touch_async,
+    dispatch_physical_touch_steps_async, generate_ios_shortcut_steps, generate_key_steps_for_char,
+    record_typed_char,
 };
 use iphone_link_apple::mirror;
 use iphone_link_video::video_hwnd::{StageKeyEvent, StagePointerEvent};
@@ -93,6 +94,7 @@ pub enum GlobalShortcutAction {
     ToggleKeyboard,
     CopyOcr,
     PastePcText,
+    SmartPaste,
     GrabLink,
     ClearCache,
     ToggleLandscape,
@@ -104,16 +106,20 @@ pub enum GlobalShortcutAction {
     IosCmd(&'static str),
 }
 
-/// Maps Win32 Virtual-Key + Ctrl/Alt modifiers to global shortcuts or iOS Cmd mappings.
-pub fn resolve_global_shortcut(vk: u16, ctrl: bool, alt: bool, _shift: bool) -> Option<GlobalShortcutAction> {
+/// Maps Win32 Virtual-Key + Ctrl/Alt/Shift modifiers to global shortcuts or iOS Cmd mappings.
+pub fn resolve_global_shortcut(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<GlobalShortcutAction> {
     if ctrl && !alt {
+        if shift && vk == 0x5A {
+            return Some(GlobalShortcutAction::IosCmd("redo")); // Ctrl+Shift+Z -> Cmd+Shift+Z
+        }
         return match vk {
-            0x4B => Some(GlobalShortcutAction::ToggleKeyboard),      // Ctrl+K
-            0x43 => Some(GlobalShortcutAction::IosCmd("copy")),        // Ctrl+C -> Cmd+C
-            0x56 => Some(GlobalShortcutAction::IosCmd("paste")),       // Ctrl+V -> Cmd+V
-            0x41 => Some(GlobalShortcutAction::IosCmd("select-all")),  // Ctrl+A -> Cmd+A
-            0x58 => Some(GlobalShortcutAction::IosCmd("cut")),         // Ctrl+X -> Cmd+X
-            0x5A => Some(GlobalShortcutAction::IosCmd("undo")),        // Ctrl+Z -> Cmd+Z
+            0x4B if !shift => Some(GlobalShortcutAction::ToggleKeyboard),      // Ctrl+K
+            0x43 if !shift => Some(GlobalShortcutAction::IosCmd("copy")),      // Ctrl+C -> Cmd+C
+            0x56 if !shift => Some(GlobalShortcutAction::SmartPaste),          // Ctrl+V -> Smart Paste (PC clipboard -> iOS pasteboard + Cmd+V)
+            0x41 if !shift => Some(GlobalShortcutAction::IosCmd("select-all")),// Ctrl+A -> Cmd+A
+            0x58 if !shift => Some(GlobalShortcutAction::IosCmd("cut")),       // Ctrl+X -> Cmd+X
+            0x5A if !shift => Some(GlobalShortcutAction::IosCmd("undo")),      // Ctrl+Z -> Cmd+Z
+            0x59 if !shift => Some(GlobalShortcutAction::IosCmd("redo")),      // Ctrl+Y -> Cmd+Shift+Z
             _ => None,
         };
     }
@@ -133,6 +139,12 @@ pub fn resolve_global_shortcut(vk: u16, ctrl: bool, alt: bool, _shift: bool) -> 
         };
     }
     None
+}
+
+/// Returns true for non-character navigation/editing virtual keys that can carry Ctrl/Shift chords.
+#[inline]
+pub fn is_editable_nav_vk(vk: u16) -> bool {
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x28 | 0x2E)
 }
 
 /// Resolves Slint key-pressed string (`ev.text`) + Ctrl/Alt modifiers to the same shortcut enum.
@@ -223,13 +235,13 @@ pub fn compute_horizontal_swipe_steps(
 ) -> Vec<TouchStep> {
     let clamped_speed = speed_pct.clamp(30, 200);
     let scale = (clamped_speed as f64) / 100.0;
-    let raw_shift = -(delta_x as f64 / 120.0) * 0.28 * scale;
+    let raw_shift = -(delta_x as f64 / 120.0) * 0.46 * scale;
     let min_norm = (MIN_HORIZONTAL_SWIPE_HID + 80.0) / 65535.0;
-    let floor_norm = (0.14 * scale.min(1.0)).max(min_norm);
+    let floor_norm = (0.28 * scale.min(1.0)).max(min_norm);
     let max_shift = if clamped_speed > 100 {
-        (0.56 * scale).clamp(0.56, 0.78)
+        (0.68 * scale).clamp(0.68, 0.84)
     } else {
-        0.56
+        0.68
     };
     let shift_nx = if raw_shift.abs() < floor_norm && delta_x != 0 {
         floor_norm * raw_shift.signum()
@@ -318,19 +330,31 @@ pub enum ActiveAxis {
     Horizontal,
 }
 
-pub const ARM_DEADZONE_HID: f64 = 180.0;
-pub const ARM_WINDOW_MS: u64 = 20;
-pub const PAN_BREAKAWAY_HID: f64 = 1050.0;
-pub const PAN_BREAKAWAY_EASE_WEIGHTS: [f64; 3] = [0.25, 0.35, 0.40];
-pub const MIN_SESSION_TRAVEL_HID: f64 = 1350.0;
-pub const IDLE_RELEASE_MS: u64 = 38;
-pub const SMOOTHING_ALPHA: f64 = 0.48;
-pub const AXIS_LOCK_WINDOW_MS: u64 = 180;
-pub const VERTICAL_HWHEEL_SUPPRESS_MS: u64 = 150;
+pub const ARM_DEADZONE_HID: f64 = 260.0;
+pub const HORIZ_ARM_DEADZONE_HID: f64 = 340.0;
+pub const ARM_WINDOW_MS: u64 = 36;
+pub const PAN_BREAKAWAY_HID: f64 = 780.0;
+pub const HORIZ_PAN_BREAKAWAY_HID: f64 = 1150.0;
+pub const PAN_BREAKAWAY_EASE_WEIGHTS: [f64; 2] = [0.45, 0.55];
+pub const MIN_SESSION_TRAVEL_HID: f64 = 1550.0;
+pub const MIN_HORIZ_SESSION_TRAVEL_HID: f64 = 2600.0;
+pub const IDLE_RELEASE_MS: u64 = 44;
+pub const HORIZ_IDLE_RELEASE_MS: u64 = 40;
+pub const SMOOTHING_ALPHA: f64 = 0.66;
+pub const HORIZ_SMOOTHING_ALPHA: f64 = 0.62;
+pub const BASE_VERTICAL_SCROLL_GAIN: f64 = 0.112;
+pub const BASE_HORIZONTAL_SCROLL_GAIN: f64 = 0.215;
+pub const DISCRETE_WHEEL_SCROLL_GAIN: f64 = 0.125;
+pub const DISCRETE_WHEEL_SMOOTHING_ALPHA: f64 = 0.54;
+pub const DISCRETE_WHEEL_IDLE_RELEASE_MS: u64 = 36;
+pub const SETTLE_BRAKE_TICKS: u8 = 2;
+pub const PINCH_IDLE_RELEASE_MS: u64 = 95;
+pub const AXIS_LOCK_WINDOW_MS: u64 = 50;
+pub const VERTICAL_HWHEEL_SUPPRESS_MS: u64 = 50;
 pub const HWHEEL_SUPPRESS_MAX_DELTA: i32 = 90;
-pub const HWHEEL_ARM_THRESHOLD: i32 = 36;
-pub const HWHEEL_ARM_WINDOW_MS: u64 = 40;
-pub const HWHEEL_COOLDOWN_MS: u64 = 260;
+pub const HWHEEL_ARM_THRESHOLD: i32 = 18;
+pub const HWHEEL_ARM_WINDOW_MS: u64 = 90;
+pub const HWHEEL_COOLDOWN_MS: u64 = 190;
 pub const MIN_HORIZONTAL_SWIPE_HID: f64 = 3200.0;
 pub const VELOCITY_SMOOTH_TAU_S: f64 = 0.018;
 pub const MOMENTUM_HANDOFF_PEAK_VEL_HID_PER_S: f64 = 42_000.0;
@@ -339,20 +363,21 @@ pub const MOMENTUM_HANDOFF_DECAY_RATIO: f64 = 0.45;
 pub const MOMENTUM_HANDOFF_DECAY_STREAK: u8 = 2;
 pub const WINDOWS_INERTIA_SUPPRESS_MS: u64 = 180;
 
-/// Deterministic state machine backing `FluidTouchpadEngine` (`120 Hz` / `8 ms` tick,
-/// `0.48` exponential smoothing + 2nd-order `dt`-normalized `f64` velocity smoother `tau = 0.018 s`,
-/// Smart Momentum Hand-Off to iOS 120 Hz ProMotion with `180 ms` Windows inertia suppression,
-/// Instant Direction-Reversal Flush, Dominant `ActiveAxis` lock, Silky 1:1 vertical curve
-/// `180`/`1050`/`1350` HID enforced on EVERY `touchUp`, and `38 ms` idle release).
+/// Unified 2-axis 120 Hz (`8 ms`) fluid touchpad state machine backing `FluidTouchpadEngine`.
+/// Tracks BOTH vertical scrolling AND horizontal 2-finger swiping continuously 1:1 with
+/// dominant-axis arbitration, single-stage responsive smoothing, instant direction-reversal flush,
+/// zero-lurch micro-scroll protection, and natural momentum release across 30%..=200% speed.
 #[derive(Debug, Clone)]
 pub struct ScrollTickPlanner {
     pub active: bool,
     pub cur_nx: f64,
     pub cur_ny: f64,
     pub pending_dy_norm: f64,
+    pub pending_dx_norm: f64,
     pub rotation_deg: u32,
     pub last_push_at: Option<Instant>,
     pub last_release_velocity: f64,
+    pub session_start_nx: f64,
     pub session_start_ny: f64,
     pub session_travel_norm: f64,
     pub session_dir_sign: f64,
@@ -360,19 +385,20 @@ pub struct ScrollTickPlanner {
     pub active_axis: ActiveAxis,
     pub axis_locked_until_ms: u64,
     pub last_vertical_event_ms: Option<u64>,
+    pub last_horizontal_event_ms: Option<u64>,
     pub hwheel_accum: i32,
     pub hwheel_window_start_ms: Option<u64>,
     pub last_hwheel_fire_ms: Option<u64>,
+    pending_stage_nx: f64,
+    pending_stage_ny: f64,
     smooth_vel_norm_per_s: f64,
-    peak_vel_hid_per_s: f64,
     last_raw_delta_y: i32,
-    decay_streak: u8,
-    windows_inertia_suppress_until_ms: u64,
-    windows_inertia_suppress_sign: f64,
     last_tick_ms: Option<u64>,
     momentum_handoff_count: u32,
     last_speed_pct: u32,
     settle_ticks_emitted: u8,
+    is_discrete_wheel: bool,
+    last_touchpad_delta_ms: Option<u64>,
 }
 
 impl Default for ScrollTickPlanner {
@@ -382,9 +408,11 @@ impl Default for ScrollTickPlanner {
             cur_nx: 0.48,
             cur_ny: 0.5,
             pending_dy_norm: 0.0,
+            pending_dx_norm: 0.0,
             rotation_deg: 0,
             last_push_at: None,
             last_release_velocity: 0.0,
+            session_start_nx: 0.48,
             session_start_ny: 0.5,
             session_travel_norm: 0.0,
             session_dir_sign: 0.0,
@@ -392,19 +420,20 @@ impl Default for ScrollTickPlanner {
             active_axis: ActiveAxis::None,
             axis_locked_until_ms: 0,
             last_vertical_event_ms: None,
+            last_horizontal_event_ms: None,
             hwheel_accum: 0,
             hwheel_window_start_ms: None,
             last_hwheel_fire_ms: None,
+            pending_stage_nx: 0.48,
+            pending_stage_ny: 0.5,
             smooth_vel_norm_per_s: 0.0,
-            peak_vel_hid_per_s: 0.0,
             last_raw_delta_y: 0,
-            decay_streak: 0,
-            windows_inertia_suppress_until_ms: 0,
-            windows_inertia_suppress_sign: 0.0,
             last_tick_ms: None,
             momentum_handoff_count: 0,
             last_speed_pct: 100,
             settle_ticks_emitted: 0,
+            is_discrete_wheel: false,
+            last_touchpad_delta_ms: None,
         }
     }
 }
@@ -421,26 +450,28 @@ impl ScrollTickPlanner {
 
     #[inline]
     fn effective_arm_deadzone_hid(&self) -> f64 {
-        if self.last_speed_pct < 100 {
-            (ARM_DEADZONE_HID * self.effective_scale()).max(70.0)
-        } else {
-            ARM_DEADZONE_HID
-        }
+        (ARM_DEADZONE_HID * self.effective_scale().clamp(0.75, 1.0)).max(200.0)
+    }
+
+    #[inline]
+    fn effective_horiz_arm_deadzone_hid(&self) -> f64 {
+        (HORIZ_ARM_DEADZONE_HID * self.effective_scale().clamp(0.75, 1.0)).max(260.0)
     }
 
     #[inline]
     fn effective_breakaway_hid(&self) -> f64 {
-        if self.last_speed_pct < 100 {
-            (PAN_BREAKAWAY_HID * self.effective_scale()).max(280.0)
+        let base = if self.active_axis == ActiveAxis::Horizontal {
+            HORIZ_PAN_BREAKAWAY_HID
         } else {
             PAN_BREAKAWAY_HID
-        }
+        };
+        (base * self.effective_scale().clamp(0.80, 1.0)).max(620.0)
     }
 
     #[inline]
     fn effective_min_travel_hid(&self) -> f64 {
-        if self.last_speed_pct < 100 {
-            (MIN_SESSION_TRAVEL_HID * self.effective_scale()).max(400.0)
+        if self.active_axis == ActiveAxis::Horizontal {
+            MIN_HORIZ_SESSION_TRAVEL_HID
         } else {
             MIN_SESSION_TRAVEL_HID
         }
@@ -449,20 +480,21 @@ impl ScrollTickPlanner {
     #[inline]
     fn effective_max_step_norm(&self) -> f64 {
         let scale = self.effective_scale();
-        if self.last_speed_pct < 100 {
-            (0.062 * scale).max(0.012)
-        } else if self.last_speed_pct > 100 {
-            (0.062 * scale.min(1.45)).min(0.090)
+        if self.active_axis == ActiveAxis::Horizontal {
+            (0.056 * scale).clamp(0.028, 0.095)
+        } else if self.is_discrete_wheel {
+            (0.032 * scale).clamp(0.016, 0.055)
         } else {
-            0.062
+            (0.048 * scale).clamp(0.024, 0.085)
         }
     }
 
     #[inline]
     fn effective_smoothing_alpha(&self) -> f64 {
-        if self.last_speed_pct < 100 {
-            let scale = self.effective_scale();
-            (SMOOTHING_ALPHA * (0.50 + 0.50 * scale)).clamp(0.26, SMOOTHING_ALPHA)
+        if self.active_axis == ActiveAxis::Horizontal {
+            HORIZ_SMOOTHING_ALPHA
+        } else if self.is_discrete_wheel {
+            DISCRETE_WHEEL_SMOOTHING_ALPHA
         } else {
             SMOOTHING_ALPHA
         }
@@ -489,7 +521,7 @@ impl ScrollTickPlanner {
     pub fn push_delta_at(
         &mut self,
         stage_nx: f64,
-        _stage_ny: f64,
+        stage_ny: f64,
         delta_y: i32,
         speed_pct: u32,
         rotation_deg: u32,
@@ -498,91 +530,57 @@ impl ScrollTickPlanner {
         if delta_y == 0 {
             return;
         }
-        let dir_sign = (delta_y as f64).signum();
-        // Suppress trailing Windows touchpad inertia deltas for 180 ms after Smart Momentum Hand-Off
-        // unless user reverses direction OR sharply accelerates a fresh flick (> 1.35x).
-        if now_ms < self.windows_inertia_suppress_until_ms {
-            let reversed = self.windows_inertia_suppress_sign.abs() > 0.5
-                && dir_sign != self.windows_inertia_suppress_sign;
-            let reaccelerated = (delta_y.abs() as f64) > (self.last_raw_delta_y.abs() as f64) * 1.35
-                && delta_y.abs() >= 24;
-            if reversed || reaccelerated {
-                self.windows_inertia_suppress_until_ms = 0;
-                self.windows_inertia_suppress_sign = 0.0;
-            } else {
-                self.last_raw_delta_y = delta_y;
-                return;
-            }
+        // While a horizontal 2-finger swipe is actively moving, ignore minor diagonal vertical jitter.
+        if self.active
+            && self.active_axis == ActiveAxis::Horizontal
+            && self
+                .last_horizontal_event_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < AXIS_LOCK_WINDOW_MS)
+        {
+            return;
+        }
+        let is_fractional = delta_y.abs() % 120 != 0;
+        if is_fractional {
+            self.last_touchpad_delta_ms = Some(now_ms);
+            self.is_discrete_wheel = false;
+        } else {
+            self.is_discrete_wheel = !self
+                .last_touchpad_delta_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < 260);
         }
 
-        // Instant Direction-Reversal Flush: zero residual accumulator & smoothed velocity immediately.
+        let dir_sign = (delta_y as f64).signum();
+
+        // Instant Direction-Reversal Flush: zero residual accumulator immediately on sign flip.
         if (self.pending_dy_norm.abs() > 1e-5 && dir_sign != self.pending_dy_norm.signum())
-            || (self.active && self.session_dir_sign.abs() > 0.5 && dir_sign != self.session_dir_sign)
+            || (self.active
+                && self.active_axis == ActiveAxis::Vertical
+                && self.session_dir_sign.abs() > 0.5
+                && dir_sign != self.session_dir_sign)
         {
             self.pending_dy_norm = 0.0;
             self.smooth_vel_norm_per_s = 0.0;
-            self.peak_vel_hid_per_s = 0.0;
-            self.decay_streak = 0;
             self.session_dir_sign = dir_sign;
         }
 
-        if self.last_raw_delta_y != 0
-            && self.last_raw_delta_y.signum() == delta_y.signum()
-            && delta_y.abs() < self.last_raw_delta_y.abs()
-        {
-            self.decay_streak = self.decay_streak.saturating_add(1);
-        } else {
-            self.decay_streak = 0;
-        }
         self.last_raw_delta_y = delta_y;
-
-        self.active_axis = ActiveAxis::Vertical;
-        let prev_vert_ms = self.last_vertical_event_ms;
         self.last_vertical_event_ms = Some(now_ms);
-        self.axis_locked_until_ms = now_ms.saturating_add(AXIS_LOCK_WINDOW_MS);
-        self.hwheel_accum = 0;
-        self.hwheel_window_start_ms = None;
+        self.pending_stage_nx = stage_nx;
+        self.pending_stage_ny = stage_ny;
 
         let clamped_speed = speed_pct.clamp(30, 200);
         self.last_speed_pct = clamped_speed;
         self.settle_ticks_emitted = 0;
         let scale = (clamped_speed as f64) / 100.0;
-        let now = Instant::now();
-        let rapid = prev_vert_ms
-            .map(|p| now_ms.saturating_sub(p) < 30)
-            .unwrap_or_else(|| {
-                self.last_push_at
-                    .is_some_and(|prev| now.duration_since(prev).as_millis() < 30)
-            });
-        // Slow mode (< 100%) strictly disables flick acceleration burst (`1.0x`) so slow scrolling stays predictable.
-        let flick_boost = if clamped_speed >= 100 && delta_y.abs() >= 60 && rapid {
-            let mag = ((delta_y.abs() - 60) as f64 / 120.0).clamp(0.0, 1.0);
-            1.15 + 0.30 * mag
+        let base_gain = if self.is_discrete_wheel {
+            DISCRETE_WHEEL_SCROLL_GAIN
         } else {
-            1.0
+            BASE_VERTICAL_SCROLL_GAIN
         };
-        self.last_push_at = Some(now);
-        // +35% vertical travel gain (0.14 -> 0.19) + flick accel (1.0x..1.45x on >=100%)
-        let dy_norm = (delta_y as f64 / 120.0) * 0.19 * flick_boost * scale;
+        self.last_push_at = Some(Instant::now());
+        let dy_norm = (delta_y as f64 / 120.0) * base_gain * scale;
         self.rotation_deg = rotation_deg % 360;
-        if !self.active {
-            // Opposite-edge runway near x = 0.48 maximizes uninterrupted single-stroke glide before re-anchor
-            self.cur_nx = if (stage_nx - 0.48).abs() <= 0.25 {
-                stage_nx.clamp(0.24, 0.72)
-            } else {
-                0.48
-            };
-            self.cur_ny = if delta_y < 0 { 0.78 } else { 0.22 };
-            self.last_release_velocity = 0.0;
-            self.smooth_vel_norm_per_s = 0.0;
-            self.peak_vel_hid_per_s = 0.0;
-            self.decay_streak = 0;
-        }
-        let max_pending = if clamped_speed < 100 {
-            (2.4 * scale).max(0.45)
-        } else {
-            (2.4 * scale).clamp(2.4, 4.8)
-        };
+        let max_pending = (0.58 * scale).clamp(0.32, 0.95);
         self.pending_dy_norm = (self.pending_dy_norm + dy_norm).clamp(-max_pending, max_pending);
     }
 
@@ -598,92 +596,83 @@ impl ScrollTickPlanner {
         if delta_x == 0 {
             return Vec::new();
         }
-        let vertical_suppress = self.active
-            || (self.active_axis == ActiveAxis::Vertical && now_ms < self.axis_locked_until_ms)
-            || self
+        // While a vertical scroll is actively moving, ignore minor diagonal horizontal jitter.
+        if self.active
+            && self.active_axis == ActiveAxis::Vertical
+            && self
                 .last_vertical_event_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) <= VERTICAL_HWHEEL_SUPPRESS_MS);
-        if vertical_suppress && delta_x.abs() < HWHEEL_SUPPRESS_MAX_DELTA {
-            self.hwheel_accum = 0;
-            self.hwheel_window_start_ms = None;
-            return Vec::new();
-        }
-        if self
-            .last_hwheel_fire_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < HWHEEL_COOLDOWN_MS)
+                .is_some_and(|t| now_ms.saturating_sub(t) < AXIS_LOCK_WINDOW_MS)
         {
             return Vec::new();
         }
-        let expired_or_flipped = self
-            .hwheel_window_start_ms
-            .is_none_or(|t| now_ms.saturating_sub(t) > HWHEEL_ARM_WINDOW_MS)
-            || (self.hwheel_accum != 0 && self.hwheel_accum.signum() != delta_x.signum());
-        if expired_or_flipped {
-            self.hwheel_accum = delta_x;
-            self.hwheel_window_start_ms = Some(now_ms);
-        } else {
-            self.hwheel_accum = self.hwheel_accum.saturating_add(delta_x);
-        }
-        if self.hwheel_accum.abs() < HWHEEL_ARM_THRESHOLD {
-            return Vec::new();
+        let clamped_speed = speed_pct.clamp(30, 200);
+        self.last_speed_pct = clamped_speed;
+        self.settle_ticks_emitted = 0;
+        let scale = (clamped_speed as f64) / 100.0;
+        // Preserve 1:1 natural polarity: swiping 2 fingers LEFT (`delta_x < 0`) drags finger RIGHT (`+nx`).
+        let dx_norm = -(delta_x as f64 / 120.0) * BASE_HORIZONTAL_SCROLL_GAIN * scale;
+        let dir_sign = dx_norm.signum();
+
+        if (self.pending_dx_norm.abs() > 1e-5 && dir_sign != self.pending_dx_norm.signum())
+            || (self.active
+                && self.active_axis == ActiveAxis::Horizontal
+                && self.session_dir_sign.abs() > 0.5
+                && dir_sign != self.session_dir_sign)
+        {
+            self.pending_dx_norm = 0.0;
+            self.smooth_vel_norm_per_s = 0.0;
+            self.session_dir_sign = dir_sign;
         }
 
-        let total_dx = self.hwheel_accum;
-        self.hwheel_accum = 0;
-        self.hwheel_window_start_ms = None;
-        self.last_hwheel_fire_ms = Some(now_ms);
-        self.active_axis = ActiveAxis::Horizontal;
-        self.axis_locked_until_ms = now_ms.saturating_add(AXIS_LOCK_WINDOW_MS);
-
-        let mut out = if self.active {
-            self.cancel_active()
-        } else {
-            Vec::new()
-        };
-        out.extend(compute_horizontal_swipe_steps(
-            stage_nx,
-            stage_ny,
-            total_dx,
-            speed_pct,
-            rotation_deg,
-        ));
-        out
+        self.last_horizontal_event_ms = Some(now_ms);
+        self.pending_stage_nx = stage_nx;
+        self.pending_stage_ny = stage_ny;
+        self.last_push_at = Some(Instant::now());
+        self.rotation_deg = rotation_deg % 360;
+        let max_pending = (0.58 * scale).clamp(0.32, 0.95);
+        self.pending_dx_norm = (self.pending_dx_norm + dx_norm).clamp(-max_pending, max_pending);
+        Vec::new()
     }
 
-    /// Ensures EVERY `touchUp` (idle release, edge re-anchor, or cancel) has strictly >=
-    /// `MIN_SESSION_TRAVEL_HID` (2200 HID > 20 pt) so iOS Instagram NEVER reads a tap.
+    /// Ensures EVERY `touchUp` has strictly >= `MIN_SESSION_TRAVEL_HID` so iOS NEVER misreads a
+    /// scroll/swipe as an accidental tap. When synthetic padding is needed on a tiny micro-scroll,
+    /// holds 1 stationary frame (`14 ms`) before lift so iOS reads ~0 velocity and NEVER flings.
     fn ensure_min_travel_before_touchup(&mut self, steps: &mut Vec<TouchStep>, step_sleep_ms: u64) {
-        let min_total_norm = (self.effective_min_travel_hid() + 80.0) / 65535.0;
+        let min_total_norm = (self.effective_min_travel_hid() + 40.0) / 65535.0;
+        let mut padded = false;
         if self.session_travel_norm < min_total_norm {
+            padded = true;
+            let is_horiz = self.active_axis == ActiveAxis::Horizontal;
+            let cur_pos = if is_horiz { self.cur_nx } else { self.cur_ny };
+            let (lo, hi) = if is_horiz { (0.04, 0.96) } else { (0.04, 0.96) };
             let mut dir = if self.session_dir_sign.abs() > 0.5 {
                 self.session_dir_sign
-            } else if self.cur_ny > 0.5 {
+            } else if cur_pos > 0.5 {
                 -1.0
             } else {
                 1.0
             };
             let deficit = min_total_norm - self.session_travel_norm;
-            let room_in_dir = if dir > 0.0 {
-                0.96 - self.cur_ny
-            } else {
-                self.cur_ny - 0.04
-            };
+            let room_in_dir = if dir > 0.0 { hi - cur_pos } else { cur_pos - lo };
             if room_in_dir < deficit {
-                let opp_room = if dir > 0.0 {
-                    self.cur_ny - 0.04
-                } else {
-                    0.96 - self.cur_ny
-                };
+                let opp_room = if dir > 0.0 { cur_pos - lo } else { hi - cur_pos };
                 if opp_room >= deficit {
                     dir = -dir;
                 }
             }
             let half = deficit * 0.5;
             for _ in 0..2 {
-                let next = (self.cur_ny + dir * half).clamp(0.04, 0.96);
-                let delta = (next - self.cur_ny).abs();
-                self.cur_ny = next;
-                self.session_travel_norm += delta.max(half);
+                if is_horiz {
+                    let next = (self.cur_nx + dir * half).clamp(lo, hi);
+                    let delta = (next - self.cur_nx).abs();
+                    self.cur_nx = next;
+                    self.session_travel_norm += delta.max(half);
+                } else {
+                    let next = (self.cur_ny + dir * half).clamp(lo, hi);
+                    let delta = (next - self.cur_ny).abs();
+                    self.cur_ny = next;
+                    self.session_travel_norm += delta.max(half);
+                }
                 let (hx, hy) =
                     stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
                 steps.push(TouchStep {
@@ -695,17 +684,14 @@ impl ScrollTickPlanner {
             }
         }
         let (hx, hy) = stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
-        // Zero-fling stationary brake in slow mode (<= 75%): hold contact stationary (~16 ms) before lift
-        if self.last_speed_pct <= 75 && self.settle_ticks_emitted < 2 {
-            let holds = 2u8.saturating_sub(self.settle_ticks_emitted);
-            for _ in 0..holds {
-                steps.push(TouchStep {
-                    contact: true,
-                    x: hx,
-                    y: hy,
-                    sleep_ms: 8,
-                });
-            }
+        if padded {
+            // Stationary hold after anti-tap pad so tiny micro-scrolls stop dead with 0 fling.
+            steps.push(TouchStep {
+                contact: true,
+                x: hx,
+                y: hy,
+                sleep_ms: 14,
+            });
         }
         steps.push(TouchStep {
             contact: false,
@@ -715,9 +701,10 @@ impl ScrollTickPlanner {
         });
     }
 
-    /// Cancels an active fluid touchpad glide cleanly, guaranteeing >= 2200 HID travel before `touchUp`.
+    /// Cancels an active fluid touchpad glide cleanly, guaranteeing >= min travel before `touchUp`.
     pub fn cancel_active(&mut self) -> Vec<TouchStep> {
         self.pending_dy_norm = 0.0;
+        self.pending_dx_norm = 0.0;
         self.last_push_at = None;
         if !self.active {
             self.session_travel_norm = 0.0;
@@ -728,25 +715,35 @@ impl ScrollTickPlanner {
         }
         let mut out = Vec::with_capacity(4);
         self.ensure_min_travel_before_touchup(&mut out, 8);
+        self.reset_active_session();
+        out
+    }
+
+    fn reset_active_session(&mut self) {
         self.active = false;
+        self.pending_dy_norm = 0.0;
+        self.pending_dx_norm = 0.0;
+        self.last_push_at = None;
         self.session_travel_norm = 0.0;
         self.session_dir_sign = 0.0;
         self.active_ticks = 0;
         self.active_axis = ActiveAxis::None;
         self.smooth_vel_norm_per_s = 0.0;
-        self.peak_vel_hid_per_s = 0.0;
-        self.decay_streak = 0;
         self.last_raw_delta_y = 0;
         self.last_tick_ms = None;
         self.settle_ticks_emitted = 0;
-        out
     }
 
-    fn drain_pending_toward_zero(&mut self, consumed: f64) {
-        if self.pending_dy_norm > 0.0 {
-            self.pending_dy_norm = (self.pending_dy_norm - consumed.abs()).max(0.0);
-        } else if self.pending_dy_norm < 0.0 {
-            self.pending_dy_norm = (self.pending_dy_norm + consumed.abs()).min(0.0);
+    fn drain_active_pending_toward_zero(&mut self, consumed: f64) {
+        let slot = if self.active_axis == ActiveAxis::Horizontal {
+            &mut self.pending_dx_norm
+        } else {
+            &mut self.pending_dy_norm
+        };
+        if *slot > 0.0 {
+            *slot = (*slot - consumed.abs()).max(0.0);
+        } else if *slot < 0.0 {
+            *slot = (*slot + consumed.abs()).min(0.0);
         }
     }
 
@@ -755,33 +752,58 @@ impl ScrollTickPlanner {
         self.advance_tick_at(idle_elapsed_ms, input_monotonic_ms())
     }
 
-    /// Deterministic clock-injected `120 Hz` tick step with 2nd-order `dt`-normalized `f64`
-    /// velocity smoothing (`tau = 0.018 s`), Smart Momentum Hand-Off (`>= 42k -> < 0.45 * peak`,
-    /// `>= 12k` HID/s, `decay_streak >= 2`), and 3-layer Anti-Ghost-Tap (`>= 1350 HID`).
+    /// Deterministic clock-injected `120 Hz` 2-axis tick step.
     pub fn advance_tick_at(&mut self, idle_elapsed_ms: u64, now_ms: u64) -> Vec<TouchStep> {
         let mut steps = Vec::new();
         if !self.active {
-            if self.pending_dy_norm.abs() <= 1e-5 {
+            let v_hid = self.pending_dy_norm.abs() * 65535.0;
+            let h_hid = self.pending_dx_norm.abs() * 65535.0;
+            if v_hid <= 0.5 && h_hid <= 0.5 {
                 return steps;
             }
-            // Guard 1: Pre-Down Priming Deadzone (scaled on slow mode, 180 HID @ >=100%) -> 0 HID reports for jitter
-            let pending_hid = self.pending_dy_norm.abs() * 65535.0;
-            if pending_hid < self.effective_arm_deadzone_hid() {
+            let v_arm_dz = self.effective_arm_deadzone_hid();
+            let h_arm_dz = self.effective_horiz_arm_deadzone_hid();
+            let pick_horiz = h_hid >= v_hid && h_hid >= h_arm_dz;
+            let pick_vert = v_hid > h_hid && v_hid >= v_arm_dz;
+            if !pick_horiz && !pick_vert {
                 if idle_elapsed_ms >= ARM_WINDOW_MS {
                     self.pending_dy_norm = 0.0;
+                    self.pending_dx_norm = 0.0;
                     self.last_push_at = None;
                     self.active_axis = ActiveAxis::None;
                 }
                 return steps;
             }
+
             self.active = true;
-            self.session_start_ny = self.cur_ny;
             self.session_travel_norm = 0.0;
-            self.session_dir_sign = self.pending_dy_norm.signum();
             self.active_ticks = 0;
             self.smooth_vel_norm_per_s = 0.0;
-            self.peak_vel_hid_per_s = 0.0;
             self.last_tick_ms = Some(now_ms);
+            if pick_horiz {
+                self.active_axis = ActiveAxis::Horizontal;
+                self.pending_dy_norm = 0.0;
+                self.session_dir_sign = self.pending_dx_norm.signum();
+                self.cur_ny = self.pending_stage_ny.clamp(0.16, 0.84);
+                self.cur_nx = if self.pending_dx_norm > 0.0 {
+                    self.pending_stage_nx.clamp(0.18, 0.42)
+                } else {
+                    self.pending_stage_nx.clamp(0.58, 0.82)
+                };
+            } else {
+                self.active_axis = ActiveAxis::Vertical;
+                self.pending_dx_norm = 0.0;
+                self.session_dir_sign = self.pending_dy_norm.signum();
+                // Anchor near the pointer's actual pane while preserving >= 0.22 runway in the scroll direction.
+                self.cur_nx = self.pending_stage_nx.clamp(0.14, 0.86);
+                self.cur_ny = if self.pending_dy_norm < 0.0 {
+                    self.pending_stage_ny.clamp(0.32, 0.84)
+                } else {
+                    self.pending_stage_ny.clamp(0.16, 0.68)
+                };
+            }
+            self.session_start_nx = self.cur_nx;
+            self.session_start_ny = self.cur_ny;
             let (hx, hy) = stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
             steps.push(TouchStep {
                 contact: true,
@@ -792,6 +814,7 @@ impl ScrollTickPlanner {
             return steps;
         }
 
+        let is_horiz = self.active_axis == ActiveAxis::Horizontal;
         let dt_ms = self
             .last_tick_ms
             .map(|p| now_ms.saturating_sub(p))
@@ -801,87 +824,93 @@ impl ScrollTickPlanner {
         self.last_tick_ms = Some(now_ms);
         let dt_s = (dt_ms as f64) / 1000.0;
 
+        let pending = if is_horiz {
+            self.pending_dx_norm
+        } else {
+            self.pending_dy_norm
+        };
         let breakaway_target_norm = self.effective_breakaway_hid() / 65535.0;
-        let need_breakaway_step = self.active_ticks < 3
+        let need_breakaway_step = self.active_ticks < 2
             && self.session_travel_norm < breakaway_target_norm
             && self.session_dir_sign.abs() > 0.5;
         let max_step_norm = self.effective_max_step_norm();
         let eff_alpha = self.effective_smoothing_alpha();
 
-        if self.pending_dy_norm.abs() >= 0.0005 || need_breakaway_step {
+        if pending.abs() >= 0.0004 || need_breakaway_step {
             self.active_ticks = self.active_ticks.saturating_add(1);
-            if self.pending_dy_norm.abs() >= 0.0005 {
-                self.session_dir_sign = self.pending_dy_norm.signum();
+            if pending.abs() >= 0.0004 {
+                self.session_dir_sign = pending.signum();
             }
 
-            // 2nd-order dt-normalized f64 velocity smoother (tau = 0.018 s) over scaled step cap
-            let desired_chunk = if self.pending_dy_norm.abs() <= 0.0020 {
-                self.pending_dy_norm
+            // Single-stage responsive 120 Hz drain (zero double-filter rubber-band lag).
+            let mut chunk = if pending.abs() <= 0.0018 {
+                pending
             } else {
-                (self.pending_dy_norm * eff_alpha).clamp(-max_step_norm, max_step_norm)
-            };
-            let v_target = desired_chunk / dt_s;
-            let mut chunk = if self.pending_dy_norm.abs() <= 0.0020 {
-                self.smooth_vel_norm_per_s = v_target;
-                desired_chunk
-            } else if self.smooth_vel_norm_per_s.abs() < 1e-6 {
-                // Cold-start first move tick: track desired_chunk cleanly with 0 attenuation stall
-                self.smooth_vel_norm_per_s = v_target;
-                desired_chunk
-            } else {
-                let alpha_v = 1.0 - (-dt_s / VELOCITY_SMOOTH_TAU_S).exp();
-                self.smooth_vel_norm_per_s += (v_target - self.smooth_vel_norm_per_s) * alpha_v;
-                (self.smooth_vel_norm_per_s * dt_s).clamp(-max_step_norm, max_step_norm)
+                (pending * eff_alpha).clamp(-max_step_norm, max_step_norm)
             };
 
-            // Adaptive Gentle Breakaway: 3-step ease-in ramp (25% -> 35% -> 40% of 1050 HID)
-            if self.active_ticks <= 3 && self.session_travel_norm < breakaway_target_norm {
-                let cum_weight: f64 = PAN_BREAKAWAY_EASE_WEIGHTS[..(self.active_ticks as usize)]
-                    .iter()
-                    .sum();
+            // Gentle 2-tick pan breakaway so iOS UIScrollView engages immediately without lurching.
+            if self.active_ticks <= 2 && self.session_travel_norm < breakaway_target_norm {
+                let idx = (self.active_ticks as usize).min(PAN_BREAKAWAY_EASE_WEIGHTS.len());
+                let cum_weight: f64 = PAN_BREAKAWAY_EASE_WEIGHTS[..idx].iter().sum();
                 let target_at_tick = breakaway_target_norm * cum_weight;
                 let min_step = (target_at_tick - self.session_travel_norm).max(0.0);
                 if chunk.abs() < min_step || chunk * self.session_dir_sign <= 0.0 {
                     chunk = self.session_dir_sign * min_step;
-                    self.smooth_vel_norm_per_s = chunk / dt_s;
                 }
-            } else if chunk.abs() > self.pending_dy_norm.abs() {
-                // Never allow velocity lag to overshoot accumulated pending travel on deceleration.
-                chunk = self.session_dir_sign * self.pending_dy_norm.abs();
-                self.smooth_vel_norm_per_s = chunk / dt_s;
+            } else if chunk.abs() > pending.abs() {
+                chunk = self.session_dir_sign * pending.abs();
             }
-            self.drain_pending_toward_zero(chunk);
+
+            self.drain_active_pending_toward_zero(chunk);
             self.last_release_velocity = chunk;
+            let inst_vel_norm = chunk / dt_s;
+            let alpha_v = 1.0 - (-dt_s / VELOCITY_SMOOTH_TAU_S).exp();
+            self.smooth_vel_norm_per_s += alpha_v * (inst_vel_norm - self.smooth_vel_norm_per_s);
             self.session_travel_norm += chunk.abs();
 
-            let cur_vel_hid = (chunk.abs() / dt_s) * 65535.0;
-            self.peak_vel_hid_per_s = self.peak_vel_hid_per_s.max(cur_vel_hid);
-
+            let rem_hid = if is_horiz {
+                self.pending_dx_norm.abs() * 65535.0
+            } else {
+                self.pending_dy_norm.abs() * 65535.0
+            };
             let min_reanchor_rem = self.effective_min_travel_hid();
-            let next_y = self.cur_ny + chunk;
-            if next_y < 0.10 || next_y > 0.90 {
-                let rem_hid = self.pending_dy_norm.abs() * 65535.0;
-                if rem_hid >= min_reanchor_rem {
-                    self.cur_ny = next_y.clamp(0.10, 0.90);
-                    self.ensure_min_travel_before_touchup(&mut steps, 4);
-                    if let Some(last) = steps.last_mut() {
-                        last.sleep_ms = 4;
+
+            if is_horiz {
+                let next_x = self.cur_nx + chunk;
+                if next_x < 0.06 || next_x > 0.94 {
+                    if rem_hid >= min_reanchor_rem {
+                        self.cur_nx = next_x.clamp(0.06, 0.94);
+                        self.ensure_min_travel_before_touchup(&mut steps, 4);
+                        if let Some(last) = steps.last_mut() {
+                            last.sleep_ms = 2;
+                        }
+                        self.cur_nx = if next_x > 0.94 { 0.24 } else { 0.76 };
+                        self.session_start_nx = self.cur_nx;
+                        self.session_travel_norm = 0.0;
+                        self.active_ticks = 2;
+                        let (rhx, rhy) =
+                            stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
+                        steps.push(TouchStep {
+                            contact: true,
+                            x: rhx,
+                            y: rhy,
+                            sleep_ms: 0,
+                        });
+                    } else {
+                        self.cur_nx = next_x.clamp(0.06, 0.94);
+                        self.pending_dx_norm = 0.0;
+                        let (hx, hy) =
+                            stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
+                        steps.push(TouchStep {
+                            contact: true,
+                            x: hx,
+                            y: hy,
+                            sleep_ms: 0,
+                        });
                     }
-                    self.cur_ny = if next_y > 0.90 { 0.22 } else { 0.78 };
-                    self.session_start_ny = self.cur_ny;
-                    self.session_travel_norm = 0.0;
-                    self.active_ticks = 0;
-                    let (rhx, rhy) =
-                        stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
-                    steps.push(TouchStep {
-                        contact: true,
-                        x: rhx,
-                        y: rhy,
-                        sleep_ms: 0,
-                    });
                 } else {
-                    self.cur_ny = next_y.clamp(0.10, 0.90);
-                    self.pending_dy_norm = 0.0;
+                    self.cur_nx = next_x;
                     let (hx, hy) =
                         stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
                     steps.push(TouchStep {
@@ -892,51 +921,82 @@ impl ScrollTickPlanner {
                     });
                 }
             } else {
-                self.cur_ny = next_y;
-                let (hx, hy) = stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
-                steps.push(TouchStep {
-                    contact: true,
-                    x: hx,
-                    y: hy,
-                    sleep_ms: 0,
-                });
-            }
-
-            // Smart Momentum Hand-Off to native iOS 120 Hz ProMotion (strictly disabled on slow mode <= 75%
-            // so 30%..75% scrolling stops accurately right under the finger without jumping 1-2 feed posts).
-            if self.active
-                && self.last_speed_pct > 75
-                && (self.session_travel_norm * 65535.0) >= self.effective_min_travel_hid()
-                && self.peak_vel_hid_per_s >= MOMENTUM_HANDOFF_PEAK_VEL_HID_PER_S
-                && self.decay_streak >= MOMENTUM_HANDOFF_DECAY_STREAK
-                && cur_vel_hid < self.peak_vel_hid_per_s * MOMENTUM_HANDOFF_DECAY_RATIO
-                && cur_vel_hid >= MOMENTUM_HANDOFF_MIN_RELEASE_VEL_HID_PER_S
-            {
-                let release_sign = self.session_dir_sign;
-                self.ensure_min_travel_before_touchup(&mut steps, 6);
-                self.active = false;
-                self.pending_dy_norm = 0.0;
-                self.last_push_at = None;
-                self.session_travel_norm = 0.0;
-                self.session_dir_sign = 0.0;
-                self.active_ticks = 0;
-                self.active_axis = ActiveAxis::None;
-                self.smooth_vel_norm_per_s = 0.0;
-                self.peak_vel_hid_per_s = 0.0;
-                self.decay_streak = 0;
-                self.last_tick_ms = None;
-                self.settle_ticks_emitted = 0;
-                self.momentum_handoff_count = self.momentum_handoff_count.saturating_add(1);
-                self.windows_inertia_suppress_until_ms =
-                    now_ms.saturating_add(WINDOWS_INERTIA_SUPPRESS_MS);
-                self.windows_inertia_suppress_sign = release_sign;
+                let next_y = self.cur_ny + chunk;
+                if next_y < 0.08 || next_y > 0.92 {
+                    if rem_hid >= min_reanchor_rem {
+                        self.cur_ny = next_y.clamp(0.08, 0.92);
+                        // Brief stationary brake before edge re-anchor lift so iOS never injects a fling jump mid-scroll.
+                        let (bhx, bhy) =
+                            stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
+                        steps.push(TouchStep {
+                            contact: true,
+                            x: bhx,
+                            y: bhy,
+                            sleep_ms: 10,
+                        });
+                        self.ensure_min_travel_before_touchup(&mut steps, 4);
+                        if let Some(last) = steps.last_mut() {
+                            last.sleep_ms = 2;
+                        }
+                        self.cur_ny = if next_y > 0.92 { 0.24 } else { 0.76 };
+                        self.session_start_ny = self.cur_ny;
+                        self.session_travel_norm = 0.0;
+                        self.active_ticks = 2;
+                        let (rhx, rhy) =
+                            stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
+                        steps.push(TouchStep {
+                            contact: true,
+                            x: rhx,
+                            y: rhy,
+                            sleep_ms: 0,
+                        });
+                    } else {
+                        self.cur_ny = next_y.clamp(0.08, 0.92);
+                        self.pending_dy_norm = 0.0;
+                        let (hx, hy) =
+                            stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
+                        steps.push(TouchStep {
+                            contact: true,
+                            x: hx,
+                            y: hy,
+                            sleep_ms: 0,
+                        });
+                    }
+                } else {
+                    self.cur_ny = next_y;
+                    let (hx, hy) =
+                        stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
+                    steps.push(TouchStep {
+                        contact: true,
+                        x: hx,
+                        y: hy,
+                        sleep_ms: 0,
+                    });
+                }
             }
             return steps;
         }
 
-        // Slow-mode stationary pre-release settle before 38 ms idle release so UIScrollView reads ~0 release velocity
-        if self.last_speed_pct <= 75 && self.settle_ticks_emitted < 3 && idle_elapsed_ms < IDLE_RELEASE_MS {
-            self.settle_ticks_emitted = self.settle_ticks_emitted.saturating_add(1);
+        let other_pending_hid = if is_horiz {
+            self.pending_dy_norm.abs() * 65535.0
+        } else {
+            self.pending_dx_norm.abs() * 65535.0
+        };
+        if other_pending_hid >= self.effective_arm_deadzone_hid() {
+            let saved_dx = if is_horiz { 0.0 } else { self.pending_dx_norm };
+            let saved_dy = if is_horiz { self.pending_dy_norm } else { 0.0 };
+            self.ensure_min_travel_before_touchup(&mut steps, 6);
+            self.reset_active_session();
+            self.pending_dx_norm = saved_dx;
+            self.pending_dy_norm = saved_dy;
+            return steps;
+        }
+
+        // Planted zero-velocity brake across ALL speeds before touchUp: Windows Precision Touchpad
+        // already provides native deceleration deltas, so emitting stationary contact ticks (~24 ms)
+        // zeroes iOS UIPanGestureRecognizer release velocity and stops the page cleanly without slip.
+        if self.settle_ticks_emitted < SETTLE_BRAKE_TICKS {
+            self.settle_ticks_emitted += 1;
             let (hx, hy) = stage_norm_to_ios_hid(self.cur_nx, self.cur_ny, self.rotation_deg);
             steps.push(TouchStep {
                 contact: true,
@@ -947,29 +1007,149 @@ impl ScrollTickPlanner {
             return steps;
         }
 
-        // Velocity-preserving release after 38 ms idle; Guard 3 strictly enforces min travel before touchUp
-        if idle_elapsed_ms >= IDLE_RELEASE_MS {
+        let release_ms = if is_horiz {
+            HORIZ_IDLE_RELEASE_MS
+        } else if self.is_discrete_wheel {
+            DISCRETE_WHEEL_IDLE_RELEASE_MS
+        } else {
+            IDLE_RELEASE_MS
+        };
+        if idle_elapsed_ms >= release_ms {
             self.ensure_min_travel_before_touchup(&mut steps, 8);
-            self.active = false;
-            self.pending_dy_norm = 0.0;
-            self.last_push_at = None;
-            self.session_travel_norm = 0.0;
-            self.session_dir_sign = 0.0;
-            self.active_ticks = 0;
-            self.active_axis = ActiveAxis::None;
-            self.smooth_vel_norm_per_s = 0.0;
-            self.peak_vel_hid_per_s = 0.0;
-            self.decay_streak = 0;
-            self.last_raw_delta_y = 0;
-            self.last_tick_ms = None;
-            self.settle_ticks_emitted = 0;
+            self.reset_active_session();
         }
         steps
     }
 }
 
+/// Live 120 Hz 2-finger pinch zoom planner driven by `Ctrl+Wheel` (both discrete mouse wheel
+/// and continuous Windows Precision Touchpad pinch gestures).
+#[derive(Debug, Clone, Default)]
+pub struct PinchZoomPlanner {
+    pub active: bool,
+    pub sent_down: bool,
+    pub center_x: u16,
+    pub center_y: u16,
+    pub cur_span: f64,
+    pub target_span: f64,
+    pub last_event_at: Option<Instant>,
+}
+
+impl PinchZoomPlanner {
+    fn build_contacts(cx: u16, cy: u16, span: f64, touching: bool) -> [TouchscreenContact; 2] {
+        let half = (span * 0.5).round().clamp(1000.0, 26000.0) as u16;
+        let half_y = half / 2;
+        let x0 = cx.saturating_sub(half).max(1000);
+        let y0 = cy.saturating_sub(half_y).max(1000);
+        let x1 = cx.saturating_add(half).min(64535);
+        let y1 = cy.saturating_add(half_y).min(64535);
+        [
+            TouchscreenContact {
+                identity: 0,
+                touching,
+                x: x0,
+                y: y0,
+            },
+            TouchscreenContact {
+                identity: 1,
+                touching,
+                x: x1,
+                y: y1,
+            },
+        ]
+    }
+
+    pub fn push_delta(&mut self, hid_x: u16, hid_y: u16, delta_y: i32, speed_pct: u32) {
+        if delta_y == 0 {
+            return;
+        }
+        let cx = hid_x.clamp(12_000, 53_535);
+        let cy = hid_y.clamp(12_000, 53_535);
+        let scale = (speed_pct.clamp(30, 200) as f64) / 100.0;
+        let span_delta = (delta_y as f64 / 120.0) * 11_000.0 * scale;
+        if !self.active {
+            self.active = true;
+            self.sent_down = false;
+            self.center_x = cx;
+            self.center_y = cy;
+            self.cur_span = if delta_y > 0 { 11_000.0 } else { 30_000.0 };
+            self.target_span = (self.cur_span + span_delta).clamp(4_500.0, 44_000.0);
+        } else {
+            self.target_span = (self.target_span + span_delta).clamp(4_500.0, 44_000.0);
+        }
+        self.last_event_at = Some(Instant::now());
+    }
+
+    pub fn advance_tick(&mut self) -> Option<[TouchscreenContact; 2]> {
+        if !self.active {
+            return None;
+        }
+        if !self.sent_down {
+            self.sent_down = true;
+            return Some(Self::build_contacts(
+                self.center_x,
+                self.center_y,
+                self.cur_span,
+                true,
+            ));
+        }
+        let diff = self.target_span - self.cur_span;
+        if diff.abs() >= 120.0 {
+            let step = if diff.abs() <= 240.0 {
+                diff
+            } else {
+                (diff * 0.42).clamp(-3200.0, 3200.0)
+            };
+            self.cur_span = (self.cur_span + step).clamp(4_500.0, 44_000.0);
+            return Some(Self::build_contacts(
+                self.center_x,
+                self.center_y,
+                self.cur_span,
+                true,
+            ));
+        }
+        let idle_ms = self
+            .last_event_at
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(PINCH_IDLE_RELEASE_MS);
+        if idle_ms >= PINCH_IDLE_RELEASE_MS {
+            self.active = false;
+            self.sent_down = false;
+            self.last_event_at = None;
+            return Some(Self::build_contacts(
+                self.center_x,
+                self.center_y,
+                self.cur_span,
+                false,
+            ));
+        }
+        None
+    }
+
+    pub fn cancel(&mut self) -> Option<[TouchscreenContact; 2]> {
+        if !self.active {
+            return None;
+        }
+        let emit_lift = self.sent_down;
+        self.active = false;
+        self.sent_down = false;
+        self.last_event_at = None;
+        if emit_lift {
+            Some(Self::build_contacts(
+                self.center_x,
+                self.center_y,
+                self.cur_span,
+                false,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 struct ScrollWorkerShared {
     planner: ScrollTickPlanner,
+    pinch: PinchZoomPlanner,
     last_event_at: Instant,
     stop: bool,
 }
@@ -990,6 +1170,7 @@ impl FluidTouchpadEngine {
         let shared = Arc::new((
             Mutex::new(ScrollWorkerShared {
                 planner: ScrollTickPlanner::default(),
+                pinch: PinchZoomPlanner::default(),
                 last_event_at: Instant::now(),
                 stop: false,
             }),
@@ -1001,10 +1182,15 @@ impl FluidTouchpadEngine {
             .spawn(move || {
                 let mut timer_active = false;
                 loop {
-                    let (steps, active_now, should_stop) = {
+                    let (steps, pinch_frame, active_now, should_stop) = {
                         let (lock, cvar) = &*w_shared;
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !g.stop && !g.planner.active && g.planner.pending_dy_norm.abs() <= 1e-5 {
+                        while !g.stop
+                            && !g.planner.active
+                            && !g.pinch.active
+                            && g.planner.pending_dy_norm.abs() <= 1e-5
+                            && g.planner.pending_dx_norm.abs() <= 1e-5
+                        {
                             if timer_active {
                                 time_end_1ms();
                                 timer_active = false;
@@ -1012,6 +1198,7 @@ impl FluidTouchpadEngine {
                             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
                         if g.stop {
+                            let lift_pinch = g.pinch.cancel();
                             if g.planner.active {
                                 let (hx, hy) = stage_norm_to_ios_hid(
                                     g.planner.cur_nx,
@@ -1026,22 +1213,31 @@ impl FluidTouchpadEngine {
                                         y: hy,
                                         sleep_ms: 0,
                                     }],
+                                    lift_pinch,
                                     false,
                                     true,
                                 )
                             } else {
-                                (Vec::new(), false, true)
+                                (Vec::new(), lift_pinch, false, true)
                             }
+                        } else if g.pinch.active {
+                            let p_frame = g.pinch.advance_tick();
+                            (Vec::new(), p_frame, g.pinch.active, false)
                         } else {
                             let idle_ms = g.last_event_at.elapsed().as_millis() as u64;
                             let out = g.planner.advance_tick(idle_ms);
-                            (out, g.planner.active, false)
+                            (out, None, g.planner.active, false)
                         }
                     };
 
                     if active_now && !timer_active {
                         time_begin_1ms();
                         timer_active = true;
+                    }
+                    if let Some(contacts) = pinch_frame {
+                        if !mirror::is_airplay_standalone_no_hid_active() {
+                            let _ = dispatch_physical_multitouch_async(&contacts);
+                        }
                     }
                     for st in steps {
                         if !mirror::is_airplay_standalone_no_hid_active() {
@@ -1066,6 +1262,24 @@ impl FluidTouchpadEngine {
         Self { shared, worker }
     }
 
+    pub fn push_pinch_delta(&self, hid_x: u16, hid_y: u16, delta_y: i32, speed_pct: u32) {
+        let cancel_scroll_steps = {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut g) = lock.lock() {
+                let steps = g.planner.cancel_active();
+                g.pinch.push_delta(hid_x, hid_y, delta_y, speed_pct);
+                g.last_event_at = Instant::now();
+                cvar.notify_one();
+                steps
+            } else {
+                Vec::new()
+            }
+        };
+        if !cancel_scroll_steps.is_empty() && !mirror::is_airplay_standalone_no_hid_active() {
+            let _ = dispatch_physical_touch_steps_async(&cancel_scroll_steps);
+        }
+    }
+
     pub fn push_vertical_delta(
         &self,
         stage_nx: f64,
@@ -1074,12 +1288,23 @@ impl FluidTouchpadEngine {
         speed_pct: u32,
         rotation_deg: u32,
     ) {
-        let (lock, cvar) = &*self.shared;
-        if let Ok(mut g) = lock.lock() {
-            g.planner
-                .push_delta(stage_nx, stage_ny, delta_y, speed_pct, rotation_deg);
-            g.last_event_at = Instant::now();
-            cvar.notify_one();
+        let lift_pinch = {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut g) = lock.lock() {
+                let p = g.pinch.cancel();
+                g.planner
+                    .push_delta(stage_nx, stage_ny, delta_y, speed_pct, rotation_deg);
+                g.last_event_at = Instant::now();
+                cvar.notify_one();
+                p
+            } else {
+                None
+            }
+        };
+        if let Some(contacts) = lift_pinch {
+            if !mirror::is_airplay_standalone_no_hid_active() {
+                let _ = dispatch_physical_multitouch_async(&contacts);
+            }
         }
     }
 
@@ -1091,41 +1316,51 @@ impl FluidTouchpadEngine {
         speed_pct: u32,
         rotation_deg: u32,
     ) -> Vec<TouchStep> {
-        let (lock, cvar) = &*self.shared;
-        let out = if let Ok(mut g) = lock.lock() {
-            let steps = g.planner.push_horizontal_delta_at(
-                stage_nx,
-                stage_ny,
-                delta_x,
-                speed_pct,
-                rotation_deg,
-                input_monotonic_ms(),
-            );
-            cvar.notify_one();
-            steps
-        } else {
-            Vec::new()
+        let (out, lift_pinch) = {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut g) = lock.lock() {
+                let p = g.pinch.cancel();
+                let steps = g.planner.push_horizontal_delta_at(
+                    stage_nx,
+                    stage_ny,
+                    delta_x,
+                    speed_pct,
+                    rotation_deg,
+                    input_monotonic_ms(),
+                );
+                g.last_event_at = Instant::now();
+                cvar.notify_one();
+                (steps, p)
+            } else {
+                (Vec::new(), None)
+            }
         };
+        if let Some(contacts) = lift_pinch {
+            if !mirror::is_airplay_standalone_no_hid_active() {
+                let _ = dispatch_physical_multitouch_async(&contacts);
+            }
+        }
         out
     }
 
     pub fn cancel_active_touch(&self) {
-        let steps = {
+        let (steps, lift_pinch) = {
             let (lock, cvar) = &*self.shared;
             let mut g = match lock.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
             let out = g.planner.cancel_active();
+            let p = g.pinch.cancel();
             cvar.notify_one();
-            out
+            (out, p)
         };
-        if !steps.is_empty() && !mirror::is_airplay_standalone_no_hid_active() {
-            for st in steps {
-                let _ = dispatch_physical_touch(st.contact, st.x, st.y);
-                if st.sleep_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(st.sleep_ms));
-                }
+        if !mirror::is_airplay_standalone_no_hid_active() {
+            if let Some(contacts) = lift_pinch {
+                let _ = dispatch_physical_multitouch_async(&contacts);
+            }
+            if !steps.is_empty() {
+                let _ = dispatch_physical_touch_steps_async(&steps);
             }
         }
     }
@@ -1150,30 +1385,129 @@ pub fn dispatch_char_with_shift_latching(ch: char) -> bool {
     let ch_str = ch.encode_utf8(&mut s);
     record_typed_char(ch_str);
     if let Some(steps) = generate_key_steps_for_char(ch) {
-        return dispatch_physical_key_steps(&steps);
+        return dispatch_physical_key_steps_async(&steps);
     }
     false
 }
 
-/// Dispatches a 1-step HID key press + release by VK code (used for non-character keys: Enter, Backspace, Arrows, etc.).
-pub fn dispatch_nonchar_vk(vk: u16) -> bool {
-    // Only dispatch navigation/control keys here; printable ASCII goes via WM_CHAR + Shift Latching
-    let is_control_or_nav = matches!(
-        vk,
-        0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x28 | 0x2E
-    );
-    if !is_control_or_nav {
+/// Dispatches a 2-step or 4-step (modifier-latched) HID key sequence for non-character keys,
+/// translating Windows text-editing chords (Ctrl+Shift+Arrow -> iOS Option+Shift+Arrow,
+/// Home/End -> iOS Cmd+Left/Right, Ctrl+Backspace -> iOS Option+Backspace).
+pub fn dispatch_nonchar_vk_with_mods(vk: u16, ctrl: bool, shift: bool) -> bool {
+    if !is_editable_nav_vk(vk) {
         return false;
     }
-    if let Some(usage) = vk_to_hid_usage(vk) {
-        if vk == 0x0D {
-            record_typed_char("\n");
+    const KEY_SHIFT_LEFT: u8 = 0xE1;
+    const KEY_ALT_LEFT: u8 = 0xE2; // iOS Option (word navigation / word delete)
+    const KEY_CMD_LEFT: u8 = 0xE3; // iOS Command (line / document navigation)
+
+    let (mods, key_usage): (Vec<u8>, u8) = match vk {
+        // Home -> iOS Cmd+Left (line start) or Ctrl+Home -> Cmd+Up (document start)
+        0x24 => {
+            let mut m = vec![KEY_CMD_LEFT];
+            if shift {
+                m.push(KEY_SHIFT_LEFT);
+            }
+            (m, if ctrl { 0x52 } else { 0x50 })
         }
-        let sent_down = dispatch_physical_key_usages(&[usage]);
-        let _ = dispatch_physical_key_usages(&[]);
-        return sent_down;
+        // End -> iOS Cmd+Right (line end) or Ctrl+End -> Cmd+Down (document end)
+        0x23 => {
+            let mut m = vec![KEY_CMD_LEFT];
+            if shift {
+                m.push(KEY_SHIFT_LEFT);
+            }
+            (m, if ctrl { 0x51 } else { 0x4F })
+        }
+        // Arrow keys: Ctrl -> Option (word/paragraph), Shift -> Shift (selection)
+        0x25..=0x28 => {
+            let Some(u) = vk_to_hid_usage(vk) else {
+                return false;
+            };
+            let mut m = Vec::new();
+            if ctrl {
+                m.push(KEY_ALT_LEFT);
+            }
+            if shift {
+                m.push(KEY_SHIFT_LEFT);
+            }
+            (m, u)
+        }
+        // Backspace / Delete: Ctrl -> Option (word delete)
+        0x08 | 0x2E => {
+            let Some(u) = vk_to_hid_usage(vk) else {
+                return false;
+            };
+            let mut m = Vec::new();
+            if ctrl {
+                m.push(KEY_ALT_LEFT);
+            }
+            if shift {
+                m.push(KEY_SHIFT_LEFT);
+            }
+            (m, u)
+        }
+        // Enter / Tab: preserve Shift (Shift+Enter newline, Shift+Tab back-tab)
+        0x0D | 0x09 => {
+            let Some(u) = vk_to_hid_usage(vk) else {
+                return false;
+            };
+            if vk == 0x0D {
+                record_typed_char("\n");
+            }
+            let mut m = Vec::new();
+            if shift {
+                m.push(KEY_SHIFT_LEFT);
+            }
+            (m, u)
+        }
+        _ => {
+            let Some(u) = vk_to_hid_usage(vk) else {
+                return false;
+            };
+            (Vec::new(), u)
+        }
+    };
+
+    if mods.is_empty() {
+        let steps = [
+            KeyStep {
+                keys: vec![key_usage],
+                duration_ms: 18,
+            },
+            KeyStep {
+                keys: Vec::new(),
+                duration_ms: 12,
+            },
+        ];
+        dispatch_physical_key_steps_async(&steps)
+    } else {
+        let mut chord = mods.clone();
+        chord.push(key_usage);
+        let steps = [
+            KeyStep {
+                keys: mods.clone(),
+                duration_ms: 14,
+            },
+            KeyStep {
+                keys: chord,
+                duration_ms: 20,
+            },
+            KeyStep {
+                keys: mods,
+                duration_ms: 14,
+            },
+            KeyStep {
+                keys: Vec::new(),
+                duration_ms: 12,
+            },
+        ];
+        dispatch_physical_key_steps_async(&steps)
     }
-    false
+}
+
+/// Dispatches an unmodified non-character HID key press + release by VK code.
+pub fn dispatch_nonchar_vk(vk: u16) -> bool {
+    dispatch_nonchar_vk_with_mods(vk, false, false)
 }
 
 #[inline]
@@ -1230,7 +1564,15 @@ impl NativeInputRouter {
         if let GlobalShortcutAction::IosCmd(cmd_name) = action {
             if !mirror::is_airplay_standalone_no_hid_active() {
                 if let Some(steps) = generate_ios_shortcut_steps(cmd_name) {
-                    let _ = dispatch_physical_key_steps(&steps);
+                    let _ = dispatch_physical_key_steps_async(&steps);
+                }
+                if (cmd_name == "copy" || cmd_name == "cut")
+                    && iphone_link_apple::physical_stream::is_physical_pasteboard_active()
+                {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(200));
+                        iphone_link_apple::physical_stream::request_iphone_pasteboard_pull();
+                    });
                 }
             }
             return;
@@ -1257,13 +1599,13 @@ impl NativeInputRouter {
         match ev {
             StagePointerEvent::Down { hid_x, hid_y } => {
                 self.scroll_engine.cancel_active_touch();
-                let _ = dispatch_physical_touch(true, hid_x, hid_y);
+                let _ = dispatch_physical_touch_async(true, hid_x, hid_y);
             }
             StagePointerEvent::Move { hid_x, hid_y } => {
-                let _ = dispatch_physical_touch(true, hid_x, hid_y);
+                let _ = dispatch_physical_touch_async(true, hid_x, hid_y);
             }
             StagePointerEvent::Up { hid_x, hid_y } => {
-                let _ = dispatch_physical_touch(false, hid_x, hid_y);
+                let _ = dispatch_physical_touch_async(false, hid_x, hid_y);
             }
             StagePointerEvent::Wheel {
                 hid_x,
@@ -1273,19 +1615,14 @@ impl NativeInputRouter {
                 ctrl,
             } => {
                 if ctrl {
-                    let zoom_in = delta_y >= 0;
-                    let (start_span, end_span) = if zoom_in { (9000u16, 23000u16) } else { (23000u16, 9000u16) };
-                    let frames = pinch_zoom_frames(hid_x, hid_y, start_span, end_span, 5);
-                    if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
-                        let steps = compute_wheel_touch_steps(
-                            first[0].x,
-                            first[0].y,
-                            if zoom_in { 120 } else { -120 },
-                            0,
+                    let pinch_delta = if delta_y != 0 { delta_y } else { delta_x };
+                    if pinch_delta != 0 {
+                        self.scroll_engine.push_pinch_delta(
+                            hid_x,
+                            hid_y,
+                            pinch_delta,
                             cfg.trackpad_speed_pct,
                         );
-                        let _ = last;
-                        let _ = dispatch_physical_touch_steps(&steps);
                     }
                 } else {
                     let (stage_nx, stage_ny) = ios_hid_to_stage_norm(hid_x, hid_y, cfg.rotation_deg);
@@ -1298,7 +1635,7 @@ impl NativeInputRouter {
                             cfg.rotation_deg,
                         );
                         if !steps.is_empty() {
-                            let _ = dispatch_physical_touch_steps(&steps);
+                            let _ = dispatch_physical_touch_steps_async(&steps);
                         }
                     } else if delta_y != 0 {
                         self.scroll_engine.push_vertical_delta(
@@ -1342,14 +1679,14 @@ impl NativeInputRouter {
                 }
                 self.suppressed_vk.store(0, Ordering::SeqCst);
                 if !cfg.keyboard_enabled
-                    || ctrl
                     || alt
+                    || (ctrl && !is_editable_nav_vk(vk))
                     || cfg.airplay_no_hid
                     || mirror::is_airplay_standalone_no_hid_active()
                 {
                     return;
                 }
-                let _ = dispatch_nonchar_vk(vk);
+                let _ = dispatch_nonchar_vk_with_mods(vk, ctrl, shift);
             }
             StageKeyEvent::Char { ch, ctrl, alt } => {
                 if ch < ' ' || ch.is_control() {

@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -508,7 +508,139 @@ fn apply_always_on_acrylic_with_sizemove(
 
 /// Applies the Windows 11 Always-On pure transparent Acrylic backdrop recipe on a DirectComposition HWND.
 pub fn apply_dcomp_win11_thin_acrylic(hwnd: isize, is_dark: bool, borderless_fullscreen: bool) {
+    if let Some(host) = active_host() {
+        if host.hwnd == hwnd && host.chromeless_mode.get() && !borderless_fullscreen {
+            set_dcomp_chromeless_backdrop(hwnd, true, is_dark, false);
+            return;
+        }
+        if host.hwnd == hwnd {
+            host.chromeless_backdrop_applied.set(None);
+        }
+    }
     let _ = apply_always_on_acrylic(hwnd, is_dark, borderless_fullscreen);
+}
+
+/// Switches between transparent chromeless phone mode (zero DWM extended frame, zero `WS_THICKFRAME`
+/// backing behind the 4-corner GPU clip) and normal frosted acrylic mode (idle Launchpad / Settings Drawer).
+pub fn set_dcomp_chromeless_backdrop(
+    hwnd: isize,
+    chromeless: bool,
+    is_dark: bool,
+    borderless_fullscreen: bool,
+) {
+    let want_chromeless = chromeless && !borderless_fullscreen;
+    let key = (want_chromeless, is_dark, borderless_fullscreen);
+    if let Some(host) = active_host() {
+        if host.hwnd == hwnd {
+            if host.chromeless_backdrop_applied.get() == Some(key) {
+                return;
+            }
+            host.chromeless_mode.set(want_chromeless);
+            host.dark_mode.set(is_dark);
+            host.borderless_fullscreen.set(borderless_fullscreen);
+            host.chromeless_backdrop_applied.set(Some(key));
+        }
+    }
+    if hwnd == 0 {
+        return;
+    }
+    let w32 = dcomp_win32();
+    let hwnd_ptr = hwnd as *mut c_void;
+    if !want_chromeless {
+        // Restore WS_THICKFRAME before re-applying Win11 Acrylic so Launchpad & Settings get native DWM frame.
+        unsafe {
+            let style = (w32.get_window_long_ptr_w)(hwnd_ptr, GWL_STYLE_IDX);
+            if (style as u32 & WS_THICKFRAME_FLAG) == 0 {
+                let next_style = (style as u32 | WS_THICKFRAME_FLAG) as isize;
+                let _ = (w32.set_window_long_ptr_w)(hwnd_ptr, GWL_STYLE_IDX, next_style);
+                let _ = (w32.set_window_pos)(
+                    hwnd_ptr,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE_FLAG
+                        | SWP_NOSIZE_FLAG
+                        | SWP_NOZORDER_FLAG
+                        | SWP_NOACTIVATE_FLAG
+                        | SWP_FRAMECHANGED_FLAG,
+                );
+            }
+        }
+        let _ = apply_always_on_acrylic(hwnd, is_dark, borderless_fullscreen);
+        return;
+    }
+    let fns = dwm_api_fns();
+    unsafe {
+        // 1. Retract DWM extended frame to (0,0,0,0) so DWM does NOT paint a black backing behind clipped corners.
+        if let Some(extend_fn) = fns.extend_frame {
+            let margins = Margins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 0,
+                cy_bottom_height: 0,
+            };
+            let _ = extend_fn(hwnd, &margins);
+        }
+        // 2. Disable DWM backdrop, native corner rounding, and border color completely.
+        if let Some(set_attr) = fns.set_attr {
+            let corner = DWMWCP_DONOTROUND;
+            let _ = set_attr(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let backdrop = DWMSBT_NONE;
+            let _ = set_attr(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let border = DWMWA_COLOR_NONE;
+            let _ = set_attr(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        if let Some(set_comp_attr) = fns.set_comp_attr {
+            let mut policy = AccentPolicy {
+                accent_state: 0, // ACCENT_DISABLED
+                accent_flags: 0,
+                gradient_color: 0,
+                animation_id: 0,
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: WCA_ACCENT_POLICY,
+                pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+                cb_data: std::mem::size_of::<AccentPolicy>(),
+            };
+            let _ = set_comp_attr(hwnd, &mut data);
+        }
+        // 3. Strip WS_THICKFRAME so DWM allocates zero rectangular frame surface behind WS_EX_NOREDIRECTIONBITMAP.
+        let style = (w32.get_window_long_ptr_w)(hwnd_ptr, GWL_STYLE_IDX);
+        if (style as u32 & WS_THICKFRAME_FLAG) != 0 {
+            let next_style = (style as u32 & !WS_THICKFRAME_FLAG) as isize;
+            let _ = (w32.set_window_long_ptr_w)(hwnd_ptr, GWL_STYLE_IDX, next_style);
+            let _ = (w32.set_window_pos)(
+                hwnd_ptr,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE_FLAG
+                    | SWP_NOSIZE_FLAG
+                    | SWP_NOZORDER_FLAG
+                    | SWP_NOACTIVATE_FLAG
+                    | SWP_FRAMECHANGED_FLAG,
+            );
+        }
+    }
 }
 
 /// Returns the active host's last applied Always-On SWCA Acrylic state.
@@ -525,6 +657,7 @@ pub struct DcompPresenter {
     dcomp_device: Option<ComPtr>,
     target: Option<ComPtr>,
     root_visual: Option<ComPtr>,
+    root_clip: Option<ComPtr>,
     video_visual: Option<ComPtr>,
     ui_visual: Option<ComPtr>,
     ui_swapchain: Option<ComPtr>,
@@ -535,16 +668,34 @@ pub struct DcompPresenter {
     attached_video_sc: usize,
     video_offset_x: f32,
     video_offset_y: f32,
+    clip_radius_px: f32,
+    clip_size: (u32, u32),
 }
 
 unsafe impl Send for DcompPresenter {}
 
 impl DcompPresenter {
+    pub fn clone_dcomp_device(&self) -> Option<ComPtr> {
+        self.dcomp_device.clone()
+    }
+
     /// Initializes `IDCompositionDevice`, `IDCompositionTarget`, root/video/ui visuals, and the
     /// Layer 1 `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain, presenting a 100% transparent frame.
     pub fn new(
         hwnd: isize,
         gpu: Arc<LiveD3d11Gpu>,
+        ui_width: u32,
+        ui_height: u32,
+    ) -> Result<Self, String> {
+        Self::new_with_shared_device(hwnd, gpu, None, ui_width, ui_height)
+    }
+
+    /// Initializes a DirectComposition target reusing an existing `IDCompositionDevice` when
+    /// provided so owned auxiliary windows never create redundant DComp devices on the same GPU.
+    pub fn new_with_shared_device(
+        hwnd: isize,
+        gpu: Arc<LiveD3d11Gpu>,
+        shared_device: Option<ComPtr>,
         ui_width: u32,
         ui_height: u32,
     ) -> Result<Self, String> {
@@ -554,52 +705,69 @@ impl DcompPresenter {
         let w = ui_width.max(1);
         let h = ui_height.max(1);
 
-        let dll_w: Vec<u16> = "dcomp.dll\0".encode_utf16().collect();
-        let h_dcomp = unsafe { LoadLibraryW(dll_w.as_ptr()) };
-        if h_dcomp.is_null() {
-            return Err("LoadLibraryW(dcomp.dll) failed".to_string());
-        }
+        let (h_dcomp, dcomp_device) = if let Some(dev) = shared_device {
+            (std::ptr::null_mut(), dev)
+        } else {
+            let dll_w: Vec<u16> = "dcomp.dll\0".encode_utf16().collect();
+            let h_mod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+            if h_mod.is_null() {
+                return Err("LoadLibraryW(dcomp.dll) failed".to_string());
+            }
+            let created = (|| -> Result<ComPtr, String> {
+                let p_create = unsafe {
+                    GetProcAddress(
+                        h_mod,
+                        b"DCompositionCreateDevice\0".as_ptr() as *const i8,
+                    )
+                };
+                if p_create.is_null() {
+                    return Err("GetProcAddress(DCompositionCreateDevice) failed".to_string());
+                }
+                let create_fn: FnDCompositionCreateDevice = unsafe { std::mem::transmute(p_create) };
+
+                let dxgi_dev = gpu
+                    .device()
+                    .query_interface(&IID_IDXGI_DEVICE)
+                    .map_err(|hr| format!("QueryInterface(IDXGIDevice) failed: 0x{:08X}", hr as u32))?;
+
+                let mut p_dcomp: *mut c_void = std::ptr::null_mut();
+                let hr = unsafe {
+                    create_fn(
+                        dxgi_dev.as_ptr(),
+                        &IID_IDCOMPOSITION_DEVICE,
+                        &mut p_dcomp,
+                    )
+                };
+                if hr < 0 || p_dcomp.is_null() {
+                    return Err(format!(
+                        "DCompositionCreateDevice failed: HRESULT=0x{:08X}",
+                        hr as u32
+                    ));
+                }
+                unsafe {
+                    ComPtr::from_raw(p_dcomp)
+                        .ok_or_else(|| "null IDCompositionDevice".to_string())
+                }
+            })();
+            match created {
+                Ok(dev) => (h_mod, dev),
+                Err(e) => {
+                    unsafe {
+                        let _ = FreeLibrary(h_mod);
+                    }
+                    return Err(e);
+                }
+            }
+        };
 
         let init_res = (|| -> Result<Self, String> {
-            let p_create = unsafe {
-                GetProcAddress(
-                    h_dcomp,
-                    b"DCompositionCreateDevice\0".as_ptr() as *const i8,
-                )
-            };
-            if p_create.is_null() {
-                return Err("GetProcAddress(DCompositionCreateDevice) failed".to_string());
-            }
-            let create_fn: FnDCompositionCreateDevice = unsafe { std::mem::transmute(p_create) };
-
-            let dxgi_dev = gpu
-                .device()
-                .query_interface(&IID_IDXGI_DEVICE)
-                .map_err(|hr| format!("QueryInterface(IDXGIDevice) failed: 0x{:08X}", hr as u32))?;
-
-            let mut p_dcomp: *mut c_void = std::ptr::null_mut();
-            let hr = unsafe {
-                create_fn(
-                    dxgi_dev.as_ptr(),
-                    &IID_IDCOMPOSITION_DEVICE,
-                    &mut p_dcomp,
-                )
-            };
-            if hr < 0 || p_dcomp.is_null() {
-                return Err(format!(
-                    "DCompositionCreateDevice failed: HRESULT=0x{:08X}",
-                    hr as u32
-                ));
-            }
-            let dcomp_device = unsafe {
-                ComPtr::from_raw(p_dcomp)
-                    .ok_or_else(|| "null IDCompositionDevice".to_string())?
-            };
-
             let target = Self::create_target_for_hwnd(&dcomp_device, hwnd)?;
             let root_visual = Self::create_visual(&dcomp_device)?;
             let video_visual = Self::create_visual(&dcomp_device)?;
             let ui_visual = Self::create_visual(&dcomp_device)?;
+            Self::visual_set_quality(&root_visual);
+            Self::visual_set_quality(&video_visual);
+            Self::visual_set_quality(&ui_visual);
 
             // IDCompositionTarget::SetRoot = vtable slot 3
             unsafe {
@@ -626,6 +794,7 @@ impl DcompPresenter {
                 dcomp_device: Some(dcomp_device),
                 target: Some(target),
                 root_visual: Some(root_visual),
+                root_clip: None,
                 video_visual: Some(video_visual),
                 ui_visual: Some(ui_visual),
                 ui_swapchain: Some(ui_swapchain),
@@ -636,6 +805,8 @@ impl DcompPresenter {
                 attached_video_sc: 0,
                 video_offset_x: f32::NAN,
                 video_offset_y: f32::NAN,
+                clip_radius_px: 0.0,
+                clip_size: (0, 0),
             };
 
             presenter.present_transparent_clear()?;
@@ -688,6 +859,161 @@ impl DcompPresenter {
             }
             ComPtr::from_raw(p_vis).ok_or_else(|| "null IDCompositionVisual".to_string())
         }
+    }
+
+    fn create_rectangle_clip(dcomp_dev: &ComPtr) -> Result<ComPtr, String> {
+        // IDCompositionDevice::CreateRectangleClip = vtable slot 24 (verified from Windows SDK dcomp.h)
+        unsafe {
+            let vt = dcomp_dev.vtable();
+            let create_clip: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vt.add(24));
+            let mut p_clip: *mut c_void = std::ptr::null_mut();
+            let hr = create_clip(dcomp_dev.as_ptr(), &mut p_clip);
+            if hr < 0 || p_clip.is_null() {
+                return Err(format!(
+                    "IDCompositionDevice::CreateRectangleClip failed: 0x{:08X}",
+                    hr as u32
+                ));
+            }
+            ComPtr::from_raw(p_clip).ok_or_else(|| "null IDCompositionRectangleClip".to_string())
+        }
+    }
+
+    fn visual_set_quality(visual: &ComPtr) {
+        // Verified Windows SDK 10.0.26100 dcomp.h / dcomptypes.h:
+        // IDCompositionVisual::SetBitmapInterpolationMode = slot 11 (LINEAR = 1)
+        // IDCompositionVisual::SetBorderMode              = slot 12 (SOFT   = 0)
+        unsafe {
+            let vt = visual.vtable();
+            let set_interp: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(*vt.add(11));
+            let set_border: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(*vt.add(12));
+            let _ = set_interp(visual.as_ptr(), 1);
+            let _ = set_border(visual.as_ptr(), 0);
+        }
+    }
+
+    /// Applies smooth analytic SDF sub-pixel alpha feathering to Layer 1 corners (pure borderless,
+    /// zero white outline, zero aliased corner pixels).
+    pub fn apply_aa_rounded_corner_mask(&mut self) {
+        let r = self.clip_radius_px;
+        let w = self.ui_width as usize;
+        let h = self.ui_height as usize;
+        if r <= 1.5 || w < 16 || h < 16 || self.ui_pixels.len() < w * h {
+            return;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        let cx = wf * 0.5;
+        let cy = hf * 0.5;
+        let bx = cx;
+        let by = cy;
+        let r_clamped = r.min(cx.min(cy) - 1.0);
+        let corner_span = (r_clamped.ceil() as usize + 2).min(w / 2);
+
+        for y in 0..h {
+            if y >= corner_span && y < h - corner_span {
+                continue;
+            }
+            let py = y as f32 + 0.5;
+            let row_off = y * w;
+            let mut x = 0usize;
+            while x < w {
+                if x >= corner_span && x < w - corner_span {
+                    x = w - corner_span;
+                    continue;
+                }
+                let px = x as f32 + 0.5;
+                let qx = (px - cx).abs() - (bx - r_clamped);
+                let qy = (py - cy).abs() - (by - r_clamped);
+                let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r_clamped;
+                if sdf > -0.5 {
+                    let outer_cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    let px_ref = &mut self.ui_pixels[row_off + x];
+                    if outer_cov <= 0.0 {
+                        *px_ref = PremultipliedBgra8 { b: 0, g: 0, r: 0, a: 0 };
+                    } else if outer_cov < 1.0 && px_ref.a > 0 {
+                        px_ref.r = ((px_ref.r as f32) * outer_cov).round() as u8;
+                        px_ref.g = ((px_ref.g as f32) * outer_cov).round() as u8;
+                        px_ref.b = ((px_ref.b as f32) * outer_cov).round() as u8;
+                        px_ref.a = ((px_ref.a as f32) * outer_cov).round() as u8;
+                    }
+                }
+                x += 1;
+            }
+        }
+    }
+
+    fn visual_set_clip(visual: &ComPtr, clip: *mut c_void) -> Result<(), String> {
+        // IDCompositionVisual::SetClip(IDCompositionClip*) = vtable slot 13 (MSVC reverse overload order)
+        unsafe {
+            let vt = visual.vtable();
+            let set_clip: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                std::mem::transmute(*vt.add(13));
+            let hr = set_clip(visual.as_ptr(), clip);
+            if hr < 0 {
+                return Err(format!(
+                    "IDCompositionVisual::SetClip failed: 0x{:08X}",
+                    hr as u32
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Applies GPU-antialiased rounded corner clipping on all 4 corners of `root_visual`.
+    /// Passing `radius_px <= 0.5` removes the clip cleanly (for flush fullscreen).
+    pub fn set_rounded_clip(&mut self, width: u32, height: u32, radius_px: f32) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let r = if radius_px.is_finite() && radius_px > 0.5 {
+            radius_px.min((w.min(h) as f32) * 0.45)
+        } else {
+            0.0
+        };
+        if self.clip_size == (w, h) && (self.clip_radius_px - r).abs() < 0.25 {
+            return Ok(());
+        }
+        let Some(root) = self.root_visual.as_ref() else {
+            return Ok(());
+        };
+        if r <= 0.5 {
+            let _ = Self::visual_set_clip(root, std::ptr::null_mut());
+            self.clip_radius_px = 0.0;
+            self.clip_size = (w, h);
+            return self.commit();
+        }
+        if self.root_clip.is_none() {
+            let Some(dev) = self.dcomp_device.as_ref() else {
+                return Ok(());
+            };
+            self.root_clip = Some(Self::create_rectangle_clip(dev)?);
+        }
+        let clip = self.root_clip.as_ref().unwrap();
+        // Verified Windows SDK dcomp.h IDCompositionRectangleClip float setter slots (MSVC reverse overload order):
+        // SetLeft=4, SetTop=6, SetRight=8, SetBottom=10,
+        // TopLeftX=12, TopLeftY=14, TopRightX=16, TopRightY=18,
+        // BottomLeftX=20, BottomLeftY=22, BottomRightX=24, BottomRightY=26.
+        unsafe {
+            let vt = clip.vtable();
+            let call_f32 = |slot: usize, val: f32| {
+                let f: unsafe extern "system" fn(*mut c_void, f32) -> i32 =
+                    std::mem::transmute(*vt.add(slot));
+                let _ = f(clip.as_ptr(), val);
+            };
+            call_f32(4, 0.0);
+            call_f32(6, 0.0);
+            call_f32(8, w as f32);
+            call_f32(10, h as f32);
+            for slot in [12usize, 14, 16, 18, 20, 22, 24, 26] {
+                call_f32(slot, r);
+            }
+        }
+        Self::visual_set_clip(root, clip.as_ptr())?;
+        self.clip_radius_px = r;
+        self.clip_size = (w, h);
+        self.commit()
     }
 
     fn visual_set_content(visual: &ComPtr, content: *mut c_void) -> Result<(), String> {
@@ -963,9 +1289,7 @@ impl DcompPresenter {
         }
         self.ui_width = nw;
         self.ui_height = nh;
-        if new_len < prev_len {
-            self.trim_gpu_memory();
-        }
+        let _ = prev_len;
         Ok(())
     }
 
@@ -1053,6 +1377,7 @@ impl DcompPresenter {
 impl Drop for DcompPresenter {
     fn drop(&mut self) {
         if let Some(root) = self.root_visual.as_ref() {
+            let _ = Self::visual_set_clip(root, std::ptr::null_mut());
             unsafe {
                 let vt = root.vtable();
                 // IDCompositionVisual::RemoveAllVisuals = vtable slot 18
@@ -1077,7 +1402,8 @@ impl Drop for DcompPresenter {
         }
         let _ = self.commit();
 
-        // Deterministic release order: visuals & target & swapchains BEFORE dcomp_device BEFORE FreeLibrary!
+        // Deterministic release order: visuals & clip & target & swapchains BEFORE dcomp_device BEFORE FreeLibrary!
+        self.root_clip = None;
         self.video_visual = None;
         self.ui_visual = None;
         self.root_visual = None;
@@ -1100,31 +1426,65 @@ impl Drop for DcompPresenter {
 
 const WM_APP_WAKE: u32 = 0x8001;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
+const WM_MOVE_MSG: u32 = 0x0003;
 const WM_PAINT_MSG: u32 = 0x000F;
 const WM_CLOSE_MSG: u32 = 0x0010;
 const WM_DESTROY_MSG: u32 = 0x0002;
 const WM_SIZE_MSG: u32 = 0x0005;
 const WM_ACTIVATE_MSG: u32 = 0x0006;
 const WM_ERASEBKGND_MSG: u32 = 0x0014;
+const WM_CANCELMODE_MSG: u32 = 0x001F;
 const WM_SETCURSOR_MSG: u32 = 0x0020;
+const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
+const WM_CONTEXTMENU_MSG: u32 = 0x007B;
 const WM_NCCALCSIZE_MSG: u32 = 0x0083;
 const WM_NCHITTEST_MSG: u32 = 0x0084;
 const WM_NCACTIVATE_MSG: u32 = 0x0086;
+const WM_NCMOUSEMOVE_MSG: u32 = 0x00A0;
+const WM_NCLBUTTONDOWN_MSG: u32 = 0x00A1;
 const WM_KEYDOWN_MSG: u32 = 0x0100;
 const WM_KEYUP_MSG: u32 = 0x0101;
 const WM_CHAR_MSG: u32 = 0x0102;
 const WM_SYSKEYDOWN_MSG: u32 = 0x0104;
 const WM_SYSKEYUP_MSG: u32 = 0x0105;
 const WM_SYSCHAR_MSG: u32 = 0x0106;
+const WM_UNICHAR_MSG: u32 = 0x0109;
+const WM_PASTE_MSG: u32 = 0x0302;
 const WM_MOUSEMOVE_MSG: u32 = 0x0200;
 const WM_LBUTTONDOWN_MSG: u32 = 0x0201;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
+const WM_RBUTTONDOWN_MSG: u32 = 0x0204;
+const WM_RBUTTONUP_MSG: u32 = 0x0205;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
+const WM_SIZING_MSG: u32 = 0x0214;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 const WM_ENTERSIZEMOVE_MSG: u32 = 0x0231;
 const WM_EXITSIZEMOVE_MSG: u32 = 0x0232;
+const WM_DROPFILES_MSG: u32 = 0x0233;
+const WM_NCMOUSELEAVE_MSG: u32 = 0x02A2;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_THEMECHANGED_MSG: u32 = 0x031A;
+
+const MA_NOACTIVATE_VAL: isize = 3;
+const GWL_STYLE_IDX: i32 = -16;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const SW_HIDE_FLAG: i32 = 0;
+const SW_SHOWNOACTIVATE_FLAG: i32 = 4;
+const SWP_NOSIZE_FLAG: u32 = 0x0001;
+const SWP_NOMOVE_FLAG: u32 = 0x0002;
+const SWP_FRAMECHANGED_FLAG: u32 = 0x0020;
+const MONITOR_DEFAULTTONEAREST_VAL: u32 = 2;
+
+const WMSZ_LEFT_VAL: usize = 1;
+const WMSZ_RIGHT_VAL: usize = 2;
+const WMSZ_TOP_VAL: usize = 3;
+const WMSZ_TOPLEFT_VAL: usize = 4;
+const WMSZ_TOPRIGHT_VAL: usize = 5;
+const WMSZ_BOTTOM_VAL: usize = 6;
+const WMSZ_BOTTOMLEFT_VAL: usize = 7;
+const WMSZ_BOTTOMRIGHT_VAL: usize = 8;
+const TME_NONCLIENT_FLAG: u32 = 0x0000_0010;
 
 const HTCLIENT_VAL: isize = 1;
 const HTLEFT_VAL: isize = 10;
@@ -1141,6 +1501,9 @@ const PM_REMOVE_FLAG: u32 = 0x0001;
 const TME_LEAVE_FLAG: u32 = 0x0000_0002;
 const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+const WM_COPYDATA_MSG: u32 = 0x004A;
+const WM_COPYGLOBALDATA_MSG: u32 = 0x0049;
+const MSGFLT_ALLOW_VAL: u32 = 1;
 const WS_POPUP_FLAG: u32 = 0x8000_0000;
 const WS_THICKFRAME_FLAG: u32 = 0x0004_0000;
 const WS_MINIMIZEBOX_FLAG: u32 = 0x0002_0000;
@@ -1171,12 +1534,20 @@ struct PtWin32 {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 struct RectWin32 {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+struct MonitorInfoWin32 {
+    cb_size: u32,
+    rc_monitor: RectWin32,
+    rc_work: RectWin32,
+    dw_flags: u32,
 }
 
 #[repr(C)]
@@ -1232,6 +1603,7 @@ type FnDcompGetClientRect = unsafe extern "system" fn(*mut c_void, *mut RectWin3
 type FnDcompScreenToClient = unsafe extern "system" fn(*mut c_void, *mut PtWin32) -> i32;
 type FnDcompValidateRect = unsafe extern "system" fn(*mut c_void, *const RectWin32) -> i32;
 type FnDcompSetCapture = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+type FnDcompSetFocus = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
 type FnDcompReleaseCapture = unsafe extern "system" fn() -> i32;
 type FnDcompGetKeyState = unsafe extern "system" fn(i32) -> i16;
 type FnDcompGetDpiForWindow = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -1242,6 +1614,26 @@ type FnDcompTrackMouseEvent = unsafe extern "system" fn(*mut TrackMouseEvtWin32)
 type FnDcompSetWindowPos =
     unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, i32, i32, u32) -> i32;
 type FnDcompGetModuleHandleW = unsafe extern "system" fn(*const u16) -> *mut c_void;
+type FnDcompGetWindowLongPtrW = unsafe extern "system" fn(*mut c_void, i32) -> isize;
+type FnDcompSetWindowLongPtrW = unsafe extern "system" fn(*mut c_void, i32, isize) -> isize;
+type FnDcompGetWindowRect = unsafe extern "system" fn(*mut c_void, *mut RectWin32) -> i32;
+type FnDcompGetCursorPos = unsafe extern "system" fn(*mut PtWin32) -> i32;
+type FnDcompMonitorFromWindow = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
+type FnDcompGetMonitorInfoW = unsafe extern "system" fn(*mut c_void, *mut MonitorInfoWin32) -> i32;
+type FnDcompDragAcceptFiles = unsafe extern "system" fn(*mut c_void, i32);
+type FnDcompDragQueryFileW = unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> u32;
+type FnDcompDragQueryPoint = unsafe extern "system" fn(*mut c_void, *mut PtWin32) -> i32;
+type FnDcompDragFinish = unsafe extern "system" fn(*mut c_void);
+type FnDcompChangeWindowMessageFilterEx =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *mut c_void) -> i32;
+type FnDcompGlobalLock = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+type FnDcompGlobalUnlock = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnDcompGlobalSize = unsafe extern "system" fn(*mut c_void) -> usize;
+type FnDcompRegisterClipboardFormatW = unsafe extern "system" fn(*const u16) -> u32;
+type FnDcompOleInitialize = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnDcompRegisterDragDrop = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+type FnDcompRevokeDragDrop = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnDcompReleaseStgMedium = unsafe extern "system" fn(*mut OleStgMedium);
 
 struct DcompWin32Fns {
     get_module_handle_w: FnDcompGetModuleHandleW,
@@ -1259,6 +1651,7 @@ struct DcompWin32Fns {
     screen_to_client: FnDcompScreenToClient,
     validate_rect: FnDcompValidateRect,
     set_capture: FnDcompSetCapture,
+    set_focus: FnDcompSetFocus,
     release_capture: FnDcompReleaseCapture,
     get_key_state: FnDcompGetKeyState,
     get_dpi_for_window: Option<FnDcompGetDpiForWindow>,
@@ -1267,6 +1660,25 @@ struct DcompWin32Fns {
     set_cursor: FnDcompSetCursor,
     track_mouse_event: Option<FnDcompTrackMouseEvent>,
     set_window_pos: FnDcompSetWindowPos,
+    get_window_long_ptr_w: FnDcompGetWindowLongPtrW,
+    set_window_long_ptr_w: FnDcompSetWindowLongPtrW,
+    get_window_rect: FnDcompGetWindowRect,
+    get_cursor_pos: FnDcompGetCursorPos,
+    monitor_from_window: FnDcompMonitorFromWindow,
+    get_monitor_info_w: FnDcompGetMonitorInfoW,
+    drag_accept_files: Option<FnDcompDragAcceptFiles>,
+    drag_query_file_w: Option<FnDcompDragQueryFileW>,
+    drag_query_point: Option<FnDcompDragQueryPoint>,
+    drag_finish: Option<FnDcompDragFinish>,
+    change_window_message_filter_ex: Option<FnDcompChangeWindowMessageFilterEx>,
+    global_lock: Option<FnDcompGlobalLock>,
+    global_unlock: Option<FnDcompGlobalUnlock>,
+    global_size: Option<FnDcompGlobalSize>,
+    register_clipboard_format_w: Option<FnDcompRegisterClipboardFormatW>,
+    ole_initialize: Option<FnDcompOleInitialize>,
+    register_drag_drop: Option<FnDcompRegisterDragDrop>,
+    revoke_drag_drop: Option<FnDcompRevokeDragDrop>,
+    release_stg_medium: Option<FnDcompReleaseStgMedium>,
 }
 
 fn dcomp_win32() -> &'static DcompWin32Fns {
@@ -1274,13 +1686,32 @@ fn dcomp_win32() -> &'static DcompWin32Fns {
     FNS.get_or_init(|| unsafe {
         let k32_w: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
         let u32_w: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let s32_w: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
+        let o32_w: Vec<u16> = "ole32.dll\0".encode_utf16().collect();
         let hk = LoadLibraryW(k32_w.as_ptr());
         let hu = LoadLibraryW(u32_w.as_ptr());
+        let hs = LoadLibraryW(s32_w.as_ptr());
+        let ho = LoadLibraryW(o32_w.as_ptr());
         let gk = |n: &[u8]| GetProcAddress(hk, n.as_ptr() as *const i8);
         let gu = |n: &[u8]| GetProcAddress(hu, n.as_ptr() as *const i8);
+        let gs = |n: &[u8]| if hs.is_null() { std::ptr::null_mut() } else { GetProcAddress(hs, n.as_ptr() as *const i8) };
+        let go = |n: &[u8]| if ho.is_null() { std::ptr::null_mut() } else { GetProcAddress(ho, n.as_ptr() as *const i8) };
         let opt_dpi = gu(b"GetDpiForWindow\0");
         let opt_ctx = gu(b"SetProcessDpiAwarenessContext\0");
         let opt_tme = gu(b"TrackMouseEvent\0");
+        let opt_daf = gs(b"DragAcceptFiles\0");
+        let opt_dqf = gs(b"DragQueryFileW\0");
+        let opt_dqp = gs(b"DragQueryPoint\0");
+        let opt_df = gs(b"DragFinish\0");
+        let opt_cwmf = gu(b"ChangeWindowMessageFilterEx\0");
+        let opt_gl = gk(b"GlobalLock\0");
+        let opt_gu = gk(b"GlobalUnlock\0");
+        let opt_gsz = gk(b"GlobalSize\0");
+        let opt_rcf = gu(b"RegisterClipboardFormatW\0");
+        let opt_ole_init = go(b"OleInitialize\0");
+        let opt_rdd = go(b"RegisterDragDrop\0");
+        let opt_revdd = go(b"RevokeDragDrop\0");
+        let opt_rsm = go(b"ReleaseStgMedium\0");
         DcompWin32Fns {
             get_module_handle_w: std::mem::transmute(gk(b"GetModuleHandleW\0")),
             def_window_proc_w: std::mem::transmute(gu(b"DefWindowProcW\0")),
@@ -1297,6 +1728,7 @@ fn dcomp_win32() -> &'static DcompWin32Fns {
             screen_to_client: std::mem::transmute(gu(b"ScreenToClient\0")),
             validate_rect: std::mem::transmute(gu(b"ValidateRect\0")),
             set_capture: std::mem::transmute(gu(b"SetCapture\0")),
+            set_focus: std::mem::transmute(gu(b"SetFocus\0")),
             release_capture: std::mem::transmute(gu(b"ReleaseCapture\0")),
             get_key_state: std::mem::transmute(gu(b"GetKeyState\0")),
             get_dpi_for_window: if opt_dpi.is_null() {
@@ -1317,16 +1749,645 @@ fn dcomp_win32() -> &'static DcompWin32Fns {
                 Some(std::mem::transmute(opt_tme))
             },
             set_window_pos: std::mem::transmute(gu(b"SetWindowPos\0")),
+            get_window_long_ptr_w: std::mem::transmute(gu(b"GetWindowLongPtrW\0")),
+            set_window_long_ptr_w: std::mem::transmute(gu(b"SetWindowLongPtrW\0")),
+            get_window_rect: std::mem::transmute(gu(b"GetWindowRect\0")),
+            get_cursor_pos: std::mem::transmute(gu(b"GetCursorPos\0")),
+            monitor_from_window: std::mem::transmute(gu(b"MonitorFromWindow\0")),
+            get_monitor_info_w: std::mem::transmute(gu(b"GetMonitorInfoW\0")),
+            drag_accept_files: if opt_daf.is_null() { None } else { Some(std::mem::transmute(opt_daf)) },
+            drag_query_file_w: if opt_dqf.is_null() { None } else { Some(std::mem::transmute(opt_dqf)) },
+            drag_query_point: if opt_dqp.is_null() { None } else { Some(std::mem::transmute(opt_dqp)) },
+            drag_finish: if opt_df.is_null() { None } else { Some(std::mem::transmute(opt_df)) },
+            change_window_message_filter_ex: if opt_cwmf.is_null() { None } else { Some(std::mem::transmute(opt_cwmf)) },
+            global_lock: if opt_gl.is_null() { None } else { Some(std::mem::transmute(opt_gl)) },
+            global_unlock: if opt_gu.is_null() { None } else { Some(std::mem::transmute(opt_gu)) },
+            global_size: if opt_gsz.is_null() { None } else { Some(std::mem::transmute(opt_gsz)) },
+            register_clipboard_format_w: if opt_rcf.is_null() { None } else { Some(std::mem::transmute(opt_rcf)) },
+            ole_initialize: if opt_ole_init.is_null() { None } else { Some(std::mem::transmute(opt_ole_init)) },
+            register_drag_drop: if opt_rdd.is_null() { None } else { Some(std::mem::transmute(opt_rdd)) },
+            revoke_drag_drop: if opt_revdd.is_null() { None } else { Some(std::mem::transmute(opt_revdd)) },
+            release_stg_medium: if opt_rsm.is_null() { None } else { Some(std::mem::transmute(opt_rsm)) },
         }
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropPayload {
+    Files(Vec<std::path::PathBuf>),
+    ImagePng { bytes: Vec<u8>, name: String },
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropPreviewKind {
+    Files {
+        count: usize,
+        all_images: bool,
+        first_name: String,
+    },
+    Image,
+    Url,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropHoverEvent {
+    Enter {
+        kind: DropPreviewKind,
+        client_x: i32,
+        client_y: i32,
+    },
+    Over {
+        client_x: i32,
+        client_y: i32,
+    },
+    Leave,
+}
+
+const IID_IUNKNOWN_OLE: Guid = Guid {
+    data1: 0x0000_0000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IDROPTARGET_OLE: Guid = Guid {
+    data1: 0x0000_0122,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const CF_DIB_FMT: u16 = 8;
+const CF_UNICODETEXT_FMT: u16 = 13;
+const CF_HDROP_FMT: u16 = 15;
+const CF_DIBV5_FMT: u16 = 17;
+const DVASPECT_CONTENT_VAL: u32 = 1;
+const TYMED_HGLOBAL_VAL: u32 = 1;
+const TYMED_ISTREAM_VAL: u32 = 4;
+const DROPEFFECT_NONE_VAL: u32 = 0;
+const DROPEFFECT_COPY_VAL: u32 = 1;
+const E_NOINTERFACE_HR: i32 = 0x8000_4002u32 as i32;
+
+#[repr(C)]
+struct OleFormatEtc {
+    cf_format: u16,
+    ptd: *mut c_void,
+    dw_aspect: u32,
+    lindex: i32,
+    tymed: u32,
+}
+
+#[repr(C)]
+struct OleStgMedium {
+    tymed: u32,
+    data: *mut c_void,
+    punk_for_release: *mut c_void,
+}
+
+#[repr(C)]
+struct OleDropTargetVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u64, *mut u32) -> i32,
+    drag_over: unsafe extern "system" fn(*mut c_void, u32, u64, *mut u32) -> i32,
+    drag_leave: unsafe extern "system" fn(*mut c_void) -> i32,
+    drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u64, *mut u32) -> i32,
+}
+
+#[repr(C)]
+struct OleDropTarget {
+    vtbl: *const OleDropTargetVtbl,
+    ref_count: AtomicU32,
+    hwnd: *mut c_void,
+    cached_effect: Cell<u32>,
+}
+
+static OLE_DROP_TARGET_VTBL: OleDropTargetVtbl = OleDropTargetVtbl {
+    query_interface: ole_dt_query_interface,
+    add_ref: ole_dt_add_ref,
+    release: ole_dt_release,
+    drag_enter: ole_dt_drag_enter,
+    drag_over: ole_dt_drag_over,
+    drag_leave: ole_dt_drag_leave,
+    drop: ole_dt_drop,
+};
+
+fn ole_png_format() -> u16 {
+    static FMT: OnceLock<u16> = OnceLock::new();
+    *FMT.get_or_init(|| {
+        let Some(rcf) = dcomp_win32().register_clipboard_format_w else {
+            return 0;
+        };
+        let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        unsafe { rcf(name.as_ptr()) as u16 }
+    })
+}
+
+fn ole_url_w_format() -> u16 {
+    static FMT: OnceLock<u16> = OnceLock::new();
+    *FMT.get_or_init(|| {
+        let Some(rcf) = dcomp_win32().register_clipboard_format_w else {
+            return 0;
+        };
+        let name: Vec<u16> = "UniformResourceLocatorW\0".encode_utf16().collect();
+        unsafe { rcf(name.as_ptr()) as u16 }
+    })
+}
+
+fn is_image_file_ext(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "tif" | "tiff" | "bmp"
+    )
+}
+
+unsafe fn data_object_query_get_data(data_obj: *mut c_void, cf: u16, tymed: u32) -> bool {
+    if data_obj.is_null() || cf == 0 {
+        return false;
+    }
+    let vtbl = *(data_obj as *const *const usize);
+    type FnQueryGetData = unsafe extern "system" fn(*mut c_void, *const OleFormatEtc) -> i32;
+    let query_fn: FnQueryGetData = std::mem::transmute(*vtbl.add(5));
+    let fmt = OleFormatEtc {
+        cf_format: cf,
+        ptd: std::ptr::null_mut(),
+        dw_aspect: DVASPECT_CONTENT_VAL,
+        lindex: -1,
+        tymed,
+    };
+    query_fn(data_obj, &fmt) == 0
+}
+
+unsafe fn data_object_get_data(
+    data_obj: *mut c_void,
+    cf: u16,
+    tymed: u32,
+) -> Option<OleStgMedium> {
+    if data_obj.is_null() || cf == 0 {
+        return None;
+    }
+    let vtbl = *(data_obj as *const *const usize);
+    type FnGetData =
+        unsafe extern "system" fn(*mut c_void, *const OleFormatEtc, *mut OleStgMedium) -> i32;
+    let get_fn: FnGetData = std::mem::transmute(*vtbl.add(3));
+    let fmt = OleFormatEtc {
+        cf_format: cf,
+        ptd: std::ptr::null_mut(),
+        dw_aspect: DVASPECT_CONTENT_VAL,
+        lindex: -1,
+        tymed,
+    };
+    let mut med = OleStgMedium {
+        tymed: 0,
+        data: std::ptr::null_mut(),
+        punk_for_release: std::ptr::null_mut(),
+    };
+    if get_fn(data_obj, &fmt, &mut med) >= 0 && !med.data.is_null() {
+        Some(med)
+    } else {
+        None
+    }
+}
+
+unsafe fn release_ole_medium(med: &mut OleStgMedium) {
+    if let Some(rsm) = dcomp_win32().release_stg_medium {
+        rsm(med);
+    }
+}
+
+unsafe fn read_hglobal_bytes(hglobal: *mut c_void, max_bytes: usize) -> Option<Vec<u8>> {
+    let fns = dcomp_win32();
+    let (Some(gl), Some(gu), Some(gsz)) = (fns.global_lock, fns.global_unlock, fns.global_size) else {
+        return None;
+    };
+    if hglobal.is_null() {
+        return None;
+    }
+    let sz = gsz(hglobal);
+    if sz == 0 || sz > max_bytes {
+        return None;
+    }
+    let ptr = gl(hglobal) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let out = std::slice::from_raw_parts(ptr, sz).to_vec();
+    let _ = gu(hglobal);
+    Some(out)
+}
+
+unsafe fn read_istream_bytes(stream_ptr: *mut c_void, max_bytes: usize) -> Option<Vec<u8>> {
+    if stream_ptr.is_null() {
+        return None;
+    }
+    let vtbl = *(stream_ptr as *const *const usize);
+    type FnStreamRead = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
+    let read_fn: FnStreamRead = std::mem::transmute(*vtbl.add(3));
+    let mut out = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let mut got = 0u32;
+        let hr = read_fn(
+            stream_ptr,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut got,
+        );
+        if hr < 0 || got == 0 {
+            break;
+        }
+        let n = got as usize;
+        if out.len().saturating_add(n) > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if n < buf.len() {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+unsafe fn read_hdrop_paths(hdrop: *mut c_void) -> Vec<std::path::PathBuf> {
+    let Some(dqf) = dcomp_win32().drag_query_file_w else {
+        return Vec::new();
+    };
+    let count = dqf(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+    let mut paths = Vec::new();
+    for idx in 0..count.min(16) {
+        let needed = dqf(hdrop, idx, std::ptr::null_mut(), 0);
+        if needed == 0 || needed > 4096 {
+            continue;
+        }
+        let mut buf = vec![0u16; (needed as usize) + 1];
+        let copied = dqf(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+        if copied > 0 {
+            let s = String::from_utf16_lossy(&buf[..copied as usize]);
+            if !s.is_empty() {
+                paths.push(std::path::PathBuf::from(s));
+            }
+        }
+    }
+    paths
+}
+
+unsafe fn read_hglobal_utf16_string(hglobal: *mut c_void) -> Option<String> {
+    let bytes = read_hglobal_bytes(hglobal, 2 * 1024 * 1024)?;
+    let u16_len = bytes.len() / 2;
+    let mut words = Vec::with_capacity(u16_len);
+    for chunk in bytes.chunks_exact(2) {
+        let w = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if w == 0 {
+            break;
+        }
+        words.push(w);
+    }
+    let s = String::from_utf16_lossy(&words).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+unsafe fn peek_ole_drop_preview(data_obj: *mut c_void) -> Option<DropPreviewKind> {
+    if data_object_query_get_data(data_obj, CF_HDROP_FMT, TYMED_HGLOBAL_VAL) {
+        if let Some(mut med) = data_object_get_data(data_obj, CF_HDROP_FMT, TYMED_HGLOBAL_VAL) {
+            let paths = read_hdrop_paths(med.data);
+            release_ole_medium(&mut med);
+            let files: Vec<std::path::PathBuf> =
+                paths.into_iter().filter(|p| p.is_file()).collect();
+            if !files.is_empty() {
+                let all_images = files.iter().all(|p| is_image_file_ext(p));
+                let first_name = files[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                return Some(DropPreviewKind::Files {
+                    count: files.len(),
+                    all_images,
+                    first_name,
+                });
+            }
+        }
+    }
+    let png_cf = ole_png_format();
+    if (png_cf != 0
+        && (data_object_query_get_data(data_obj, png_cf, TYMED_HGLOBAL_VAL)
+            || data_object_query_get_data(data_obj, png_cf, TYMED_ISTREAM_VAL)))
+        || data_object_query_get_data(data_obj, CF_DIBV5_FMT, TYMED_HGLOBAL_VAL)
+        || data_object_query_get_data(data_obj, CF_DIB_FMT, TYMED_HGLOBAL_VAL)
+    {
+        return Some(DropPreviewKind::Image);
+    }
+    let url_cf = ole_url_w_format();
+    if url_cf != 0 && data_object_query_get_data(data_obj, url_cf, TYMED_HGLOBAL_VAL) {
+        return Some(DropPreviewKind::Url);
+    }
+    if data_object_query_get_data(data_obj, CF_UNICODETEXT_FMT, TYMED_HGLOBAL_VAL) {
+        if let Some(mut med) =
+            data_object_get_data(data_obj, CF_UNICODETEXT_FMT, TYMED_HGLOBAL_VAL)
+        {
+            let text = read_hglobal_utf16_string(med.data);
+            release_ole_medium(&mut med);
+            if let Some(t) = text {
+                if t.starts_with("http://") || t.starts_with("https://") {
+                    return Some(DropPreviewKind::Url);
+                }
+                return Some(DropPreviewKind::Text);
+            }
+        }
+        return Some(DropPreviewKind::Text);
+    }
+    None
+}
+
+unsafe fn extract_ole_drop_payload(data_obj: *mut c_void) -> Option<DropPayload> {
+    const MAX_DROP_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    // 1. Explorer / file paths (CF_HDROP)
+    if let Some(mut med) = data_object_get_data(data_obj, CF_HDROP_FMT, TYMED_HGLOBAL_VAL) {
+        let paths = read_hdrop_paths(med.data);
+        release_ole_medium(&mut med);
+        let files: Vec<std::path::PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if !files.is_empty() {
+            return Some(DropPayload::Files(files));
+        }
+    }
+    // 2. Native PNG image (browsers, Figma, Slack, Electron apps)
+    let png_cf = ole_png_format();
+    if png_cf != 0 {
+        if let Some(mut med) = data_object_get_data(data_obj, png_cf, TYMED_HGLOBAL_VAL) {
+            let bytes = read_hglobal_bytes(med.data, MAX_DROP_IMAGE_BYTES);
+            release_ole_medium(&mut med);
+            if let Some(b) = bytes.filter(|v| v.starts_with(&[0x89, b'P', b'N', b'G'])) {
+                return Some(DropPayload::ImagePng {
+                    bytes: b,
+                    name: "dropped_image.png".to_string(),
+                });
+            }
+        }
+        if let Some(mut med) = data_object_get_data(data_obj, png_cf, TYMED_ISTREAM_VAL) {
+            let bytes = read_istream_bytes(med.data, MAX_DROP_IMAGE_BYTES);
+            release_ole_medium(&mut med);
+            if let Some(b) = bytes.filter(|v| v.starts_with(&[0x89, b'P', b'N', b'G'])) {
+                return Some(DropPayload::ImagePng {
+                    bytes: b,
+                    name: "dropped_image.png".to_string(),
+                });
+            }
+        }
+    }
+    // 3. DIB / DIBV5 bitmap image -> convert to PNG in-process
+    for cf in [CF_DIB_FMT, CF_DIBV5_FMT] {
+        if let Some(mut med) = data_object_get_data(data_obj, cf, TYMED_HGLOBAL_VAL) {
+            let dib = read_hglobal_bytes(med.data, 64 * 1024 * 1024);
+            release_ole_medium(&mut med);
+            if let Some(png_bytes) = dib.and_then(|d| crate::ocr_engine::dib_to_png_bytes(&d)) {
+                return Some(DropPayload::ImagePng {
+                    bytes: png_bytes,
+                    name: "dropped_image.png".to_string(),
+                });
+            }
+        }
+    }
+    // 4. Browser URL (UniformResourceLocatorW)
+    let url_cf = ole_url_w_format();
+    if url_cf != 0 {
+        if let Some(mut med) = data_object_get_data(data_obj, url_cf, TYMED_HGLOBAL_VAL) {
+            let url = read_hglobal_utf16_string(med.data);
+            release_ole_medium(&mut med);
+            if let Some(u) = url {
+                return Some(DropPayload::Text(u));
+            }
+        }
+    }
+    // 5. Plain Unicode text / links (CF_UNICODETEXT)
+    if let Some(mut med) = data_object_get_data(data_obj, CF_UNICODETEXT_FMT, TYMED_HGLOBAL_VAL) {
+        let text = read_hglobal_utf16_string(med.data);
+        release_ole_medium(&mut med);
+        if let Some(t) = text {
+            return Some(DropPayload::Text(t));
+        }
+    }
+    None
+}
+
+#[inline]
+fn unpack_pointl(pt: u64) -> (i32, i32) {
+    ((pt & 0xFFFF_FFFF) as i32, ((pt >> 32) & 0xFFFF_FFFF) as i32)
+}
+
+unsafe extern "system" fn ole_dt_query_interface(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_NOINTERFACE_HR;
+    }
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_NOINTERFACE_HR;
+    }
+    let id = &*riid;
+    let eq = |a: &Guid, b: &Guid| {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    };
+    if eq(id, &IID_IUNKNOWN_OLE) || eq(id, &IID_IDROPTARGET_OLE) {
+        *ppv = this;
+        ole_dt_add_ref(this);
+        0
+    } else {
+        E_NOINTERFACE_HR
+    }
+}
+
+unsafe extern "system" fn ole_dt_add_ref(this: *mut c_void) -> u32 {
+    let dt = &*(this as *const OleDropTarget);
+    dt.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn ole_dt_release(this: *mut c_void) -> u32 {
+    let dt = &*(this as *const OleDropTarget);
+    let prev = dt.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut OleDropTarget));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn ole_dt_drag_enter(
+    this: *mut c_void,
+    data_obj: *mut c_void,
+    _key_state: u32,
+    pt_packed: u64,
+    pdw_effect: *mut u32,
+) -> i32 {
+    let dt = &*(this as *const OleDropTarget);
+    let (sx, sy) = unpack_pointl(pt_packed);
+    let mut pt = PtWin32 { x: sx, y: sy };
+    let _ = (dcomp_win32().screen_to_client)(dt.hwnd, &mut pt);
+
+    let preview = peek_ole_drop_preview(data_obj);
+    let mut accepted = false;
+    if let Some(kind) = preview {
+        if let Some(host) = active_host() {
+            if host.hwnd == dt.hwnd as isize {
+                if let Some(ref hooks) = *host.hooks.borrow() {
+                    accepted = (hooks.on_drag_hover)(DropHoverEvent::Enter {
+                        kind,
+                        client_x: pt.x,
+                        client_y: pt.y,
+                    });
+                }
+                if accepted {
+                    host.sw_window.request_redraw();
+                    render_host_ui_if_needed(&host, false);
+                }
+            }
+        }
+    }
+    let effect = if accepted {
+        DROPEFFECT_COPY_VAL
+    } else {
+        DROPEFFECT_NONE_VAL
+    };
+    dt.cached_effect.set(effect);
+    if !pdw_effect.is_null() {
+        *pdw_effect = effect;
+    }
+    0
+}
+
+unsafe extern "system" fn ole_dt_drag_over(
+    this: *mut c_void,
+    _key_state: u32,
+    pt_packed: u64,
+    pdw_effect: *mut u32,
+) -> i32 {
+    let dt = &*(this as *const OleDropTarget);
+    let effect = dt.cached_effect.get();
+    if !pdw_effect.is_null() {
+        *pdw_effect = effect;
+    }
+    if effect != DROPEFFECT_NONE_VAL {
+        let (sx, sy) = unpack_pointl(pt_packed);
+        let mut pt = PtWin32 { x: sx, y: sy };
+        let _ = (dcomp_win32().screen_to_client)(dt.hwnd, &mut pt);
+        if let Some(host) = active_host() {
+            if host.hwnd == dt.hwnd as isize {
+                if let Some(ref hooks) = *host.hooks.borrow() {
+                    let _ = (hooks.on_drag_hover)(DropHoverEvent::Over {
+                        client_x: pt.x,
+                        client_y: pt.y,
+                    });
+                }
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn ole_dt_drag_leave(this: *mut c_void) -> i32 {
+    let dt = &*(this as *const OleDropTarget);
+    dt.cached_effect.set(DROPEFFECT_NONE_VAL);
+    if let Some(host) = active_host() {
+        if host.hwnd == dt.hwnd as isize {
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                let _ = (hooks.on_drag_hover)(DropHoverEvent::Leave);
+            }
+            host.sw_window.request_redraw();
+            render_host_ui_if_needed(&host, false);
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn ole_dt_drop(
+    this: *mut c_void,
+    data_obj: *mut c_void,
+    _key_state: u32,
+    pt_packed: u64,
+    pdw_effect: *mut u32,
+) -> i32 {
+    let dt = &*(this as *const OleDropTarget);
+    dt.cached_effect.set(DROPEFFECT_NONE_VAL);
+    let (sx, sy) = unpack_pointl(pt_packed);
+    let mut pt = PtWin32 { x: sx, y: sy };
+    let _ = (dcomp_win32().screen_to_client)(dt.hwnd, &mut pt);
+
+    if let Some(host) = active_host() {
+        if host.hwnd == dt.hwnd as isize {
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                let _ = (hooks.on_drag_hover)(DropHoverEvent::Leave);
+            }
+            host.sw_window.request_redraw();
+            render_host_ui_if_needed(&host, false);
+        }
+    }
+
+    let payload = extract_ole_drop_payload(data_obj);
+    if !pdw_effect.is_null() {
+        *pdw_effect = if payload.is_some() {
+            DROPEFFECT_COPY_VAL
+        } else {
+            DROPEFFECT_NONE_VAL
+        };
+    }
+    if let Some(p) = payload {
+        if let Some(host) = active_host() {
+            if host.hwnd == dt.hwnd as isize {
+                if let Some(ref hooks) = *host.hooks.borrow() {
+                    (hooks.on_content_dropped)(p, Some((pt.x, pt.y)));
+                }
+            }
+        }
+    }
+    0
+}
+
+unsafe fn register_ole_drop_target(hwnd: *mut c_void) -> bool {
+    let fns = dcomp_win32();
+    let (Some(ole_init), Some(reg_dd)) = (fns.ole_initialize, fns.register_drag_drop) else {
+        return false;
+    };
+    let hr_init = ole_init(std::ptr::null_mut());
+    // S_OK (0), S_FALSE (1) are valid STA init; RPC_E_CHANGED_MODE (0x80010106) means MTA
+    if hr_init < 0 {
+        return false;
+    }
+    let dt = Box::new(OleDropTarget {
+        vtbl: &OLE_DROP_TARGET_VTBL,
+        ref_count: AtomicU32::new(1),
+        hwnd,
+        cached_effect: Cell::new(DROPEFFECT_NONE_VAL),
+    });
+    let raw = Box::into_raw(dt) as *mut c_void;
+    let hr = reg_dd(hwnd, raw);
+    // RegisterDragDrop calls AddRef on success, so release our initial reference either way.
+    ole_dt_release(raw);
+    hr >= 0
+}
+
 pub struct DcompHostHooks {
     pub is_fullscreen: Box<dyn Fn() -> bool>,
+    pub is_chromeless_mirror: Box<dyn Fn() -> bool>,
+    pub get_aspect_lock: Box<dyn Fn() -> Option<(f64, i32, i32)>>,
+    pub on_hover_change: Box<dyn Fn(bool, i32, i32)>,
     pub on_nchittest: Box<dyn Fn(i32, i32, i32, i32, f32) -> isize>,
     pub on_pointer_event: Box<dyn Fn(u32, i32, i32) -> bool>,
     pub on_wheel_event: Box<dyn Fn(i32, i32, i32, bool) -> bool>,
     pub on_key_event: Box<dyn Fn(u32, usize, isize) -> bool>,
+    pub on_drag_hover: Box<dyn Fn(DropHoverEvent) -> bool>,
+    pub on_content_dropped: Box<dyn Fn(DropPayload, Option<(i32, i32)>)>,
     pub on_resized: Box<dyn Fn(u32, u32, f32)>,
     pub on_exit_sizemove: Box<dyn Fn()>,
     pub on_caption_dblclick: Box<dyn Fn()>,
@@ -1392,20 +2453,79 @@ struct ActiveHostState {
     dcomp: RefCell<Option<DcompPresenter>>,
     hooks: RefCell<Option<DcompHostHooks>>,
     mouse_tracked: Cell<bool>,
+    nc_mouse_tracked: Cell<bool>,
     scale: Cell<f32>,
     dark_mode: Cell<bool>,
     borderless_fullscreen: Cell<bool>,
+    chromeless_mode: Cell<bool>,
+    chromeless_backdrop_applied: Cell<Option<(bool, bool, bool)>>,
     last_acrylic_state: Cell<AlwaysOnAcrylicState>,
     suppress_wm_size_render: Cell<bool>,
+    chromeless_resize_dir: Cell<usize>,
+    chromeless_resize_start_pt: Cell<(i32, i32)>,
+    chromeless_resize_start_rect: Cell<RectWin32>,
+    chromeless_last_resize_rect: Cell<(i32, i32, u32, u32)>,
+    chromeless_last_resize_at: Cell<Option<Instant>>,
+    chromeless_pending_resize_rect: Cell<Option<(i32, i32, u32, u32)>>,
+    ole_drop_registered: Cell<bool>,
+    releasing_capture: Cell<bool>,
+}
+
+struct HoverBarHostState {
+    hwnd: isize,
+    owner_hwnd: isize,
+    sw_window: Rc<MinimalSoftwareWindow>,
+    dcomp: RefCell<Option<DcompPresenter>>,
+    scale: Cell<f32>,
+    visible: Cell<bool>,
+    more_open: Cell<bool>,
+    mouse_tracked: Cell<bool>,
+    dragging: Cell<bool>,
+    drag_start_cursor: Cell<(i32, i32)>,
+    drag_start_owner: Cell<(i32, i32)>,
+    drag_start_bar: Cell<(i32, i32)>,
+    last_x: Cell<i32>,
+    last_y: Cell<i32>,
+    width_px: Cell<u32>,
+    height_px: Cell<u32>,
+}
+
+struct SettingsHostState {
+    hwnd: isize,
+    owner_hwnd: isize,
+    sw_window: Rc<MinimalSoftwareWindow>,
+    dcomp: RefCell<Option<DcompPresenter>>,
+    scale: Cell<f32>,
+    visible: Cell<bool>,
+    mouse_tracked: Cell<bool>,
+    dragging: Cell<bool>,
+    pointer_down: Cell<bool>,
+    releasing_capture: Cell<bool>,
+    last_pointer_log: Cell<(f32, f32)>,
+    drag_start_cursor: Cell<(i32, i32)>,
+    drag_start_win: Cell<(i32, i32)>,
+    width_px: Cell<u32>,
+    height_px: Cell<u32>,
+    on_close_cb: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 thread_local! {
     static LAST_CREATED_SW_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
     static ACTIVE_DCOMP_HOST: RefCell<Option<Rc<ActiveHostState>>> = const { RefCell::new(None) };
+    static ACTIVE_HOVER_BAR: RefCell<Option<Rc<HoverBarHostState>>> = const { RefCell::new(None) };
+    static ACTIVE_SETTINGS_WIN: RefCell<Option<Rc<SettingsHostState>>> = const { RefCell::new(None) };
 }
 
 fn active_host() -> Option<Rc<ActiveHostState>> {
     ACTIVE_DCOMP_HOST.with(|c| c.borrow().clone())
+}
+
+fn active_hover_bar() -> Option<Rc<HoverBarHostState>> {
+    ACTIVE_HOVER_BAR.with(|c| c.borrow().clone())
+}
+
+fn active_settings_win() -> Option<Rc<SettingsHostState>> {
+    ACTIVE_SETTINGS_WIN.with(|c| c.borrow().clone())
 }
 
 fn vk_to_slint_text(vk: usize, ctrl: bool, is_key_up: bool) -> Option<SharedString> {
@@ -1477,6 +2597,7 @@ fn render_host_ui_if_needed(host: &ActiveHostState, force_upload: bool) {
         if let Some(ref mut dc) = *host.dcomp.borrow_mut() {
             let (pixels, w, _) = dc.ui_pixels_mut();
             renderer.render(pixels, w as usize);
+            dc.apply_aa_rounded_corner_mask();
             rendered = true;
         }
     });
@@ -1528,12 +2649,70 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
         }
         WM_SETCURSOR_MSG => {
             let hit = (lparam & 0xFFFF) as isize;
-            if hit == HTCLIENT_VAL || hit == 2 {
-                let arrow = (fns.load_cursor_w)(std::ptr::null_mut(), 32512usize as *const u16);
-                if !arrow.is_null() {
-                    let _ = (fns.set_cursor)(arrow);
+            let cursor_id: Option<usize> = match hit {
+                HTCLIENT_VAL | 2 => Some(32512), // IDC_ARROW
+                HTLEFT_VAL | HTRIGHT_VAL => Some(32644), // IDC_SIZEWE
+                HTTOP_VAL | HTBOTTOM_VAL => Some(32645), // IDC_SIZENS
+                HTTOPLEFT_VAL | HTBOTTOMRIGHT_VAL => Some(32642), // IDC_SIZENWSE
+                HTTOPRIGHT_VAL | HTBOTTOMLEFT_VAL => Some(32643), // IDC_SIZENESW
+                _ => None,
+            };
+            if let Some(cid) = cursor_id {
+                let cur = (fns.load_cursor_w)(std::ptr::null_mut(), cid as *const u16);
+                if !cur.is_null() {
+                    let _ = (fns.set_cursor)(cur);
                     return 1;
                 }
+            }
+            def_proc()
+        }
+        WM_MOVE_MSG => {
+            if is_hover_bar_visible() && !is_hover_bar_dragging() {
+                reposition_hover_bar_above_owner();
+            }
+            0
+        }
+        WM_NCLBUTTONDOWN_MSG => {
+            if host.chromeless_mode.get() && (HTLEFT_VAL..=HTBOTTOMRIGHT_VAL).contains(&(wparam as isize)) {
+                let mut cur_pt = PtWin32::default();
+                let _ = (fns.get_cursor_pos)(&mut cur_pt);
+                let mut wr = RectWin32::default();
+                let _ = (fns.get_window_rect)(hwnd_ptr, &mut wr);
+                host.chromeless_resize_dir.set(wparam - 9); // HTLEFT(10)->WMSZ_LEFT(1) .. HTBOTTOMRIGHT(17)->8
+                host.chromeless_resize_start_pt.set((cur_pt.x, cur_pt.y));
+                host.chromeless_resize_start_rect.set(wr);
+                set_hover_bar_visible(false);
+                let _ = (fns.set_capture)(hwnd_ptr);
+                return 0;
+            }
+            def_proc()
+        }
+        WM_CAPTURECHANGED_MSG => {
+            if host.chromeless_resize_dir.replace(0) != 0 {
+                if let Some((lx, ly, lw, lh)) = host
+                    .chromeless_pending_resize_rect
+                    .take()
+                    .or_else(|| {
+                        let r = host.chromeless_last_resize_rect.get();
+                        if r.2 >= 200 && r.3 >= 200 { Some(r) } else { None }
+                    })
+                {
+                    let _ = atomic_resize_host_window(host.hwnd, lx, ly, lw, lh);
+                }
+                if let Some(ref hooks) = *host.hooks.borrow() {
+                    (hooks.on_exit_sizemove)();
+                }
+            }
+            if !host.releasing_capture.get() {
+                if let Some(ref hooks) = *host.hooks.borrow() {
+                    let _ = (hooks.on_pointer_event)(WM_CAPTURECHANGED_MSG, 0, 0);
+                }
+            }
+            0
+        }
+        WM_CANCELMODE_MSG => {
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                let _ = (hooks.on_pointer_event)(WM_CANCELMODE_MSG, 0, 0);
             }
             def_proc()
         }
@@ -1546,9 +2725,77 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             }
             def_proc()
         }
+        WM_SIZING_MSG => {
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                if !(hooks.is_fullscreen)() && lparam != 0 {
+                    if let Some((aspect, extra_w, min_w)) = (hooks.get_aspect_lock)() {
+                        if aspect.is_finite() && aspect > 0.1 {
+                            let r = &mut *(lparam as *mut RectWin32);
+                            let min_pw = min_w.max(180);
+                            let min_ph = ((min_pw as f64) / aspect).round().max(180.0) as i32;
+                            let cur_pw = (r.right - r.left - extra_w).max(min_pw);
+                            let cur_ph = (r.bottom - r.top).max(min_ph);
+                            match wparam {
+                                WMSZ_LEFT_VAL => {
+                                    let nh = ((cur_pw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    let nw = ((nh as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    r.left = r.right - nw - extra_w;
+                                    r.bottom = r.top + nh;
+                                }
+                                WMSZ_RIGHT_VAL => {
+                                    let nh = ((cur_pw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    let nw = ((nh as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    r.right = r.left + nw + extra_w;
+                                    r.bottom = r.top + nh;
+                                }
+                                WMSZ_TOP_VAL => {
+                                    let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    r.top = r.bottom - nh;
+                                    r.right = r.left + nw + extra_w;
+                                }
+                                WMSZ_BOTTOM_VAL => {
+                                    let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    r.bottom = r.top + nh;
+                                    r.right = r.left + nw + extra_w;
+                                }
+                                WMSZ_TOPLEFT_VAL => {
+                                    let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    r.left = r.right - nw - extra_w;
+                                    r.top = r.bottom - nh;
+                                }
+                                WMSZ_TOPRIGHT_VAL => {
+                                    let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    r.right = r.left + nw + extra_w;
+                                    r.top = r.bottom - nh;
+                                }
+                                WMSZ_BOTTOMLEFT_VAL => {
+                                    let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    r.left = r.right - nw - extra_w;
+                                    r.bottom = r.top + nh;
+                                }
+                                WMSZ_BOTTOMRIGHT_VAL => {
+                                    let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                    let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                    r.right = r.left + nw + extra_w;
+                                    r.bottom = r.top + nh;
+                                }
+                                _ => {}
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+            def_proc()
+        }
         WM_ENTERSIZEMOVE_MSG => {
             // Only drop Win10 SWCA Acrylic -> BlurBehind during resize/drag; Win11 DWMSBT_TRANSIENTWINDOW needs 0 DWM calls.
-            if query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
+            if !host.chromeless_mode.get() && query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
                 let _ = apply_always_on_acrylic_with_sizemove(
                     host.hwnd,
                     host.dark_mode.get(),
@@ -1563,7 +2810,7 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             if !arrow.is_null() {
                 let _ = (fns.set_cursor)(arrow);
             }
-            if query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
+            if !host.chromeless_mode.get() && query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
                 let _ = apply_always_on_acrylic_with_sizemove(
                     host.hwnd,
                     host.dark_mode.get(),
@@ -1580,7 +2827,7 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             // Force wParam = 1 (TRUE), lParam = -1 via DefWindowProcW (exact Tahap 176/259 Always-On Acrylic trick)
             // so Windows 11 DWMSBT_TRANSIENTWINDOW (3) NEVER turns solid grey on focus loss (WA_INACTIVE) with 0 flicker!
             let res = (fns.def_window_proc_w)(hwnd_ptr, msg, 1usize, -1isize);
-            if query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
+            if !host.chromeless_mode.get() && query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
                 let _ = apply_always_on_acrylic(
                     host.hwnd,
                     host.dark_mode.get(),
@@ -1591,23 +2838,39 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
         }
         WM_ACTIVATE_MSG => {
             let active = (wparam & 0xFFFF) != 0;
+            if active {
+                let _ = (fns.set_focus)(hwnd_ptr);
+            }
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                let _ = (hooks.on_key_event)(WM_ACTIVATE_MSG, if active { 1 } else { 0 }, 0);
+            }
             host.sw_window
                 .dispatch_event(WindowEvent::WindowActiveChanged(active));
-            if query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
+            if !host.chromeless_mode.get() && query_windows_build_number() < WIN11_SYSTEMBACKDROP_MIN_BUILD {
                 let _ = apply_always_on_acrylic(
                     host.hwnd,
                     host.dark_mode.get(),
                     host.borderless_fullscreen.get(),
                 );
             }
-            0
+            def_proc()
         }
         WM_THEMECHANGED_MSG => {
-            let _ = apply_always_on_acrylic(
-                host.hwnd,
-                host.dark_mode.get(),
-                host.borderless_fullscreen.get(),
-            );
+            host.chromeless_backdrop_applied.set(None);
+            if host.chromeless_mode.get() {
+                set_dcomp_chromeless_backdrop(
+                    host.hwnd,
+                    true,
+                    host.dark_mode.get(),
+                    host.borderless_fullscreen.get(),
+                );
+            } else {
+                let _ = apply_always_on_acrylic(
+                    host.hwnd,
+                    host.dark_mode.get(),
+                    host.borderless_fullscreen.get(),
+                );
+            }
             def_proc()
         }
         WM_NCHITTEST_MSG => {
@@ -1622,37 +2885,63 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             let scale = host.scale.get();
 
             if let Some(ref hooks) = *host.hooks.borrow() {
+                let chromeless = (hooks.is_chromeless_mirror)();
                 if !(hooks.is_fullscreen)() && cw > 80 && ch > 80 {
-                    let b = (5.0 * scale).round() as i32;
-                    let in_top_right_btns = pt.y < (38.0 * scale).round() as i32
-                        && pt.x > cw - (68.0 * scale).round() as i32;
-                    let left = pt.x < b;
-                    let right = pt.x >= cw - b && !in_top_right_btns;
-                    let top = pt.y < b && !in_top_right_btns;
-                    let bottom = pt.y >= ch - b;
-                    if top && left {
-                        return HTTOPLEFT_VAL;
-                    }
-                    if top && right {
-                        return HTTOPRIGHT_VAL;
-                    }
-                    if bottom && left {
-                        return HTBOTTOMLEFT_VAL;
-                    }
-                    if bottom && right {
-                        return HTBOTTOMRIGHT_VAL;
-                    }
-                    if left {
-                        return HTLEFT_VAL;
-                    }
-                    if right {
-                        return HTRIGHT_VAL;
-                    }
-                    if top {
-                        return HTTOP_VAL;
-                    }
-                    if bottom {
-                        return HTBOTTOM_VAL;
+                    if chromeless {
+                        // Chromeless mirror keeps the full left/right/top/bottom edges free for
+                        // iOS edge swipes (Swipe Back, Notification/Control Center, Home bar)
+                        // and provides clean 4-corner aspect-locked resize handles.
+                        let corner = (14.0 * scale).round() as i32;
+                        let edge = (6.0 * scale).round() as i32;
+                        let on_left = pt.x < edge;
+                        let on_right = pt.x >= cw - edge;
+                        let on_top = pt.y < edge;
+                        let on_bottom = pt.y >= ch - edge;
+                        if pt.y < corner && pt.x < corner && (on_top || on_left) {
+                            return HTTOPLEFT_VAL;
+                        }
+                        if pt.y < corner && pt.x >= cw - corner && (on_top || on_right) {
+                            return HTTOPRIGHT_VAL;
+                        }
+                        if pt.y >= ch - corner && pt.x < corner && (on_bottom || on_left) {
+                            return HTBOTTOMLEFT_VAL;
+                        }
+                        if pt.y >= ch - corner && pt.x >= cw - corner && (on_bottom || on_right) {
+                            return HTBOTTOMRIGHT_VAL;
+                        }
+                    } else {
+                        let b = (6.0 * scale).round() as i32;
+                        let corner = (14.0 * scale).round() as i32;
+                        let in_top_right_btns = pt.y < (38.0 * scale).round() as i32
+                            && pt.x > cw - (68.0 * scale).round() as i32;
+                        let left = pt.x < b;
+                        let right = pt.x >= cw - b && !in_top_right_btns;
+                        let top = pt.y < b && !in_top_right_btns;
+                        let bottom = pt.y >= ch - b;
+                        if (pt.y < corner && pt.x < corner) && (top || left) {
+                            return HTTOPLEFT_VAL;
+                        }
+                        if (pt.y < corner && pt.x >= cw - corner) && (top || right) && !in_top_right_btns {
+                            return HTTOPRIGHT_VAL;
+                        }
+                        if (pt.y >= ch - corner && pt.x < corner) && (bottom || left) {
+                            return HTBOTTOMLEFT_VAL;
+                        }
+                        if (pt.y >= ch - corner && pt.x >= cw - corner) && (bottom || right) {
+                            return HTBOTTOMRIGHT_VAL;
+                        }
+                        if left {
+                            return HTLEFT_VAL;
+                        }
+                        if right {
+                            return HTRIGHT_VAL;
+                        }
+                        if top {
+                            return HTTOP_VAL;
+                        }
+                        if bottom {
+                            return HTBOTTOM_VAL;
+                        }
                     }
                 }
                 return (hooks.on_nchittest)(pt.x, pt.y, cw, ch, scale);
@@ -1704,12 +2993,7 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
                             }
                         }
                     }
-                    let already_committed = host.suppress_wm_size_render.get()
-                        && host
-                            .dcomp
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|dc| dc.ui_size() == (cw, ch));
+                    let already_committed = host.suppress_wm_size_render.get();
                     if !already_committed {
                         {
                             if let Some(ref mut dc) = *host.dcomp.borrow_mut() {
@@ -1728,6 +3012,123 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             0
         }
         WM_MOUSEMOVE_MSG => {
+            let resize_dir = host.chromeless_resize_dir.get();
+            if resize_dir != 0 {
+                let mut cur_pt = PtWin32::default();
+                let _ = (fns.get_cursor_pos)(&mut cur_pt);
+                let (sx, sy) = host.chromeless_resize_start_pt.get();
+                let dx = cur_pt.x - sx;
+                let dy = cur_pt.y - sy;
+                let mut r = host.chromeless_resize_start_rect.get();
+                match resize_dir {
+                    WMSZ_LEFT_VAL => r.left += dx,
+                    WMSZ_RIGHT_VAL => r.right += dx,
+                    WMSZ_TOP_VAL => r.top += dy,
+                    WMSZ_BOTTOM_VAL => r.bottom += dy,
+                    WMSZ_TOPLEFT_VAL => { r.left += dx; r.top += dy; }
+                    WMSZ_TOPRIGHT_VAL => { r.right += dx; r.top += dy; }
+                    WMSZ_BOTTOMLEFT_VAL => { r.left += dx; r.bottom += dy; }
+                    WMSZ_BOTTOMRIGHT_VAL => { r.right += dx; r.bottom += dy; }
+                    _ => {}
+                }
+                let aspect_opt = host
+                    .hooks
+                    .borrow()
+                    .as_ref()
+                    .and_then(|h| (h.get_aspect_lock)());
+                if let Some((aspect, extra_w, min_w)) = aspect_opt {
+                    if aspect.is_finite() && aspect > 0.1 {
+                        let min_pw = min_w.max(180);
+                        let min_ph = ((min_pw as f64) / aspect).round().max(180.0) as i32;
+                        let cur_pw = (r.right - r.left - extra_w).max(min_pw);
+                        let cur_ph = (r.bottom - r.top).max(min_ph);
+                        match resize_dir {
+                            WMSZ_LEFT_VAL => {
+                                let nh = ((cur_pw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                let nw = ((nh as f64) * aspect).round().max(min_pw as f64) as i32;
+                                r.left = r.right - nw - extra_w;
+                                r.bottom = r.top + nh;
+                            }
+                            WMSZ_RIGHT_VAL => {
+                                let nh = ((cur_pw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                let nw = ((nh as f64) * aspect).round().max(min_pw as f64) as i32;
+                                r.right = r.left + nw + extra_w;
+                                r.bottom = r.top + nh;
+                            }
+                            WMSZ_TOP_VAL => {
+                                let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                r.top = r.bottom - nh;
+                                r.right = r.left + nw + extra_w;
+                            }
+                            WMSZ_BOTTOM_VAL => {
+                                let nw = ((cur_ph as f64) * aspect).round().max(min_pw as f64) as i32;
+                                let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                r.bottom = r.top + nh;
+                                r.right = r.left + nw + extra_w;
+                            }
+                            WMSZ_TOPLEFT_VAL => {
+                                let proj_h = (((cur_ph as f64) + (cur_pw as f64) / aspect) * 0.5)
+                                    .round()
+                                    .max(min_ph as f64);
+                                let nw = (proj_h * aspect).round().max(min_pw as f64) as i32;
+                                let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                r.left = r.right - nw - extra_w;
+                                r.top = r.bottom - nh;
+                            }
+                            WMSZ_TOPRIGHT_VAL => {
+                                let proj_h = (((cur_ph as f64) + (cur_pw as f64) / aspect) * 0.5)
+                                    .round()
+                                    .max(min_ph as f64);
+                                let nw = (proj_h * aspect).round().max(min_pw as f64) as i32;
+                                let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                r.right = r.left + nw + extra_w;
+                                r.top = r.bottom - nh;
+                            }
+                            WMSZ_BOTTOMLEFT_VAL => {
+                                let proj_h = (((cur_ph as f64) + (cur_pw as f64) / aspect) * 0.5)
+                                    .round()
+                                    .max(min_ph as f64);
+                                let nw = (proj_h * aspect).round().max(min_pw as f64) as i32;
+                                let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                r.left = r.right - nw - extra_w;
+                                r.bottom = r.top + nh;
+                            }
+                            WMSZ_BOTTOMRIGHT_VAL => {
+                                let proj_h = (((cur_ph as f64) + (cur_pw as f64) / aspect) * 0.5)
+                                    .round()
+                                    .max(min_ph as f64);
+                                let nw = (proj_h * aspect).round().max(min_pw as f64) as i32;
+                                let nh = ((nw as f64) / aspect).round().max(min_ph as f64) as i32;
+                                r.right = r.left + nw + extra_w;
+                                r.bottom = r.top + nh;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let nw = (r.right - r.left).max(200) as u32;
+                let nh = (r.bottom - r.top).max(200) as u32;
+                let next_rect = (r.left, r.top, nw, nh);
+                if host.chromeless_last_resize_rect.get() != next_rect {
+                    // Pace live chromeless drag to ~80 Hz (12 ms) and skip CPU Slint/UI swapchain
+                    // reallocation until mouse-up so resizing tracks at silky-smooth 60+ FPS.
+                    let ready = host
+                        .chromeless_last_resize_at
+                        .get()
+                        .map(|t| t.elapsed() >= Duration::from_millis(12))
+                        .unwrap_or(true);
+                    if ready {
+                        host.chromeless_last_resize_rect.set(next_rect);
+                        host.chromeless_last_resize_at.set(Some(Instant::now()));
+                        host.chromeless_pending_resize_rect.set(None);
+                        let _ = live_chromeless_resize_host_window(host.hwnd, r.left, r.top, nw, nh);
+                    } else {
+                        host.chromeless_pending_resize_rect.set(Some(next_rect));
+                    }
+                }
+                return 0;
+            }
             if !host.mouse_tracked.get() {
                 if let Some(tme) = fns.track_mouse_event {
                     let mut evt = TrackMouseEvtWin32 {
@@ -1743,6 +3144,9 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             }
             let cx = (lparam & 0xFFFF) as i16 as i32;
             let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(ref h) = *host.hooks.borrow() {
+                (h.on_hover_change)(true, cx, cy);
+            }
             let consumed = host
                 .hooks
                 .borrow()
@@ -1757,14 +3161,52 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             }
             0
         }
+        WM_NCMOUSEMOVE_MSG => {
+            if !host.nc_mouse_tracked.get() {
+                if let Some(tme) = fns.track_mouse_event {
+                    let mut evt = TrackMouseEvtWin32 {
+                        cb_size: std::mem::size_of::<TrackMouseEvtWin32>() as u32,
+                        dw_flags: TME_LEAVE_FLAG | TME_NONCLIENT_FLAG,
+                        hwnd_track: hwnd_ptr,
+                        dw_hover_time: 0,
+                    };
+                    if tme(&mut evt) != 0 {
+                        host.nc_mouse_tracked.set(true);
+                    }
+                }
+            }
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = PtWin32 { x: sx, y: sy };
+            let _ = (fns.screen_to_client)(hwnd_ptr, &mut pt);
+            if let Some(ref h) = *host.hooks.borrow() {
+                (h.on_hover_change)(true, pt.x, pt.y);
+            }
+            def_proc()
+        }
         WM_MOUSELEAVE_MSG => {
             host.mouse_tracked.set(false);
+            if !host.nc_mouse_tracked.get() {
+                if let Some(ref h) = *host.hooks.borrow() {
+                    (h.on_hover_change)(false, -1, -1);
+                }
+            }
             host.sw_window.dispatch_event(WindowEvent::PointerExited);
             0
+        }
+        WM_NCMOUSELEAVE_MSG => {
+            host.nc_mouse_tracked.set(false);
+            if !host.mouse_tracked.get() {
+                if let Some(ref h) = *host.hooks.borrow() {
+                    (h.on_hover_change)(false, -1, -1);
+                }
+            }
+            def_proc()
         }
         WM_LBUTTONDOWN_MSG => {
             let cx = (lparam & 0xFFFF) as i16 as i32;
             let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let _ = (fns.set_focus)(hwnd_ptr);
             let _ = (fns.set_capture)(hwnd_ptr);
             let consumed = host
                 .hooks
@@ -1783,15 +3225,35 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             0
         }
         WM_LBUTTONUP_MSG => {
+            if host.chromeless_resize_dir.replace(0) != 0 {
+                let _ = (fns.release_capture)();
+                if let Some((lx, ly, lw, lh)) = host
+                    .chromeless_pending_resize_rect
+                    .take()
+                    .or_else(|| {
+                        let r = host.chromeless_last_resize_rect.get();
+                        if r.2 >= 200 && r.3 >= 200 { Some(r) } else { None }
+                    })
+                {
+                    host.chromeless_last_resize_rect.set((lx, ly, lw, lh));
+                    let _ = atomic_resize_host_window(host.hwnd, lx, ly, lw, lh);
+                }
+                if let Some(ref hooks) = *host.hooks.borrow() {
+                    (hooks.on_exit_sizemove)();
+                }
+                return 0;
+            }
             let cx = (lparam & 0xFFFF) as i16 as i32;
             let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let _ = (fns.release_capture)();
             let consumed = host
                 .hooks
                 .borrow()
                 .as_ref()
                 .map(|h| (h.on_pointer_event)(msg, cx, cy))
                 .unwrap_or(false);
+            host.releasing_capture.set(true);
+            let _ = (fns.release_capture)();
+            host.releasing_capture.set(false);
             if !consumed {
                 let s = host.scale.get();
                 let pos = LogicalPosition::new(cx as f32 / s, cy as f32 / s);
@@ -1802,6 +3264,52 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             }
             0
         }
+        WM_RBUTTONDOWN_MSG => {
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let _ = (fns.set_focus)(hwnd_ptr);
+            let consumed = host
+                .hooks
+                .borrow()
+                .as_ref()
+                .map(|h| (h.on_pointer_event)(msg, cx, cy))
+                .unwrap_or(false);
+            if consumed {
+                let _ = (fns.set_capture)(hwnd_ptr);
+            } else {
+                let s = host.scale.get();
+                let pos = LogicalPosition::new(cx as f32 / s, cy as f32 / s);
+                host.sw_window.dispatch_event(WindowEvent::PointerPressed {
+                    position: pos,
+                    button: PointerEventButton::Right,
+                });
+            }
+            0
+        }
+        WM_RBUTTONUP_MSG => {
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let consumed = host
+                .hooks
+                .borrow()
+                .as_ref()
+                .map(|h| (h.on_pointer_event)(msg, cx, cy))
+                .unwrap_or(false);
+            if consumed {
+                host.releasing_capture.set(true);
+                let _ = (fns.release_capture)();
+                host.releasing_capture.set(false);
+            } else {
+                let s = host.scale.get();
+                let pos = LogicalPosition::new(cx as f32 / s, cy as f32 / s);
+                host.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                    position: pos,
+                    button: PointerEventButton::Right,
+                });
+            }
+            0
+        }
+        WM_CONTEXTMENU_MSG => 0,
         WM_MOUSEWHEEL_MSG | WM_MOUSEHWHEEL_MSG => {
             let sx = (lparam & 0xFFFF) as i16 as i32;
             let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -1827,6 +3335,21 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             0
         }
         WM_SYSCHAR_MSG => 0,
+        WM_PASTE_MSG => {
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                let _ = (hooks.on_key_event)(WM_PASTE_MSG, wparam, lparam);
+            }
+            0
+        }
+        WM_UNICHAR_MSG => {
+            if wparam == 0xFFFF {
+                return 1; // UNICODE_NOCHAR -> advertise UTF-32 WM_UNICHAR support
+            }
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                let _ = (hooks.on_key_event)(WM_UNICHAR_MSG, wparam, lparam);
+            }
+            0
+        }
         WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG | WM_KEYUP_MSG | WM_SYSKEYUP_MSG | WM_CHAR_MSG => {
             let consumed = host
                 .hooks
@@ -1848,6 +3371,44 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
                 0
             }
         }
+        WM_DROPFILES_MSG => {
+            let hdrop = wparam as *mut c_void;
+            if let (Some(dqf), Some(df)) = (fns.drag_query_file_w, fns.drag_finish) {
+                let mut drop_pt_raw = PtWin32 { x: 0, y: 0 };
+                let drop_pt = fns
+                    .drag_query_point
+                    .and_then(|dqp| {
+                        if dqp(hdrop, &mut drop_pt_raw) != 0 {
+                            Some((drop_pt_raw.x, drop_pt_raw.y))
+                        } else {
+                            None
+                        }
+                    });
+                let count = dqf(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+                let mut paths = Vec::new();
+                for idx in 0..count.min(16) {
+                    let needed = dqf(hdrop, idx, std::ptr::null_mut(), 0);
+                    if needed == 0 || needed > 4096 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (needed as usize) + 1];
+                    let copied = dqf(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+                    if copied > 0 {
+                        let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                        if !s.is_empty() {
+                            paths.push(std::path::PathBuf::from(s));
+                        }
+                    }
+                }
+                df(hdrop);
+                if !paths.is_empty() {
+                    if let Some(ref hooks) = *host.hooks.borrow() {
+                        (hooks.on_content_dropped)(DropPayload::Files(paths), drop_pt);
+                    }
+                }
+            }
+            0
+        }
         WM_APP_WAKE => {
             if drain_proxy_tasks() {
                 proxy_state().quit_requested.store(true, Ordering::SeqCst);
@@ -1863,6 +3424,11 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             0
         }
         WM_DESTROY_MSG => {
+            if host.ole_drop_registered.replace(false) {
+                if let Some(rev) = fns.revoke_drag_drop {
+                    let _ = rev(hwnd_ptr);
+                }
+            }
             proxy_state().quit_requested.store(true, Ordering::SeqCst);
             0
         }
@@ -1945,13 +3511,29 @@ impl Platform for Win32DcompPlatform {
             if let Some(host) = active_host() {
                 render_host_ui_if_needed(&host, false);
             }
+            if let Some(bar) = active_hover_bar() {
+                if bar.visible.get() {
+                    render_hover_bar_ui_if_needed(&bar, false);
+                }
+            }
+            if let Some(swin) = active_settings_win() {
+                if swin.visible.get() {
+                    render_settings_ui_if_needed(&swin, false);
+                }
+            }
             if drain_proxy_tasks() || ps.quit_requested.load(Ordering::Relaxed) {
                 break;
             }
 
             let has_anims = active_host()
                 .map(|h| h.sw_window.has_active_animations())
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || active_hover_bar()
+                    .map(|b| b.visible.get() && b.sw_window.has_active_animations())
+                    .unwrap_or(false)
+                || active_settings_win()
+                    .map(|s| s.visible.get() && s.sw_window.has_active_animations())
+                    .unwrap_or(false);
             let mut wait_ms = slint::platform::duration_until_next_timer_update()
                 .map(|d| d.as_millis().clamp(1, 5000) as u32)
                 .unwrap_or(u32::MAX);
@@ -2050,6 +3632,19 @@ pub fn create_single_dcomp_host(
     if hwnd_ptr.is_null() {
         return Err("CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP) failed".to_string());
     }
+    let ole_drop_ok = unsafe { register_ole_drop_target(hwnd_ptr) };
+    if !ole_drop_ok {
+        if let Some(daf) = fns.drag_accept_files {
+            unsafe { daf(hwnd_ptr, 1); }
+        }
+    }
+    if let Some(cwmf) = fns.change_window_message_filter_ex {
+        unsafe {
+            let _ = cwmf(hwnd_ptr, WM_DROPFILES_MSG, MSGFLT_ALLOW_VAL, std::ptr::null_mut());
+            let _ = cwmf(hwnd_ptr, WM_COPYDATA_MSG, MSGFLT_ALLOW_VAL, std::ptr::null_mut());
+            let _ = cwmf(hwnd_ptr, WM_COPYGLOBALDATA_MSG, MSGFLT_ALLOW_VAL, std::ptr::null_mut());
+        }
+    }
     let hwnd = hwnd_ptr as isize;
     let initial_acrylic = apply_always_on_acrylic(hwnd, dark_mode, false);
 
@@ -2082,11 +3677,22 @@ pub fn create_single_dcomp_host(
         dcomp: RefCell::new(Some(dcomp)),
         hooks: RefCell::new(Some(hooks)),
         mouse_tracked: Cell::new(false),
+        nc_mouse_tracked: Cell::new(false),
         scale: Cell::new(scale),
         dark_mode: Cell::new(dark_mode),
         borderless_fullscreen: Cell::new(false),
+        chromeless_mode: Cell::new(false),
+        chromeless_backdrop_applied: Cell::new(None),
         last_acrylic_state: Cell::new(initial_acrylic),
         suppress_wm_size_render: Cell::new(false),
+        chromeless_resize_dir: Cell::new(0),
+        chromeless_resize_start_pt: Cell::new((0, 0)),
+        chromeless_resize_start_rect: Cell::new(RectWin32::default()),
+        chromeless_last_resize_rect: Cell::new((0, 0, 0, 0)),
+        chromeless_last_resize_at: Cell::new(None),
+        chromeless_pending_resize_rect: Cell::new(None),
+        ole_drop_registered: Cell::new(ole_drop_ok),
+        releasing_capture: Cell::new(false),
     });
 
     ACTIVE_DCOMP_HOST.with(|c| {
@@ -2106,6 +3712,15 @@ pub fn create_single_dcomp_host(
     }
     sw_win.dispatch_event(WindowEvent::WindowActiveChanged(true));
     Ok(hwnd)
+}
+
+/// Synchronizes the 4-corner GPU rounded clip on the active DirectComposition `root_visual`.
+pub fn sync_active_dcomp_rounded_clip(width: u32, height: u32, radius_px: f32) {
+    if let Some(host) = active_host() {
+        if let Some(ref mut dc) = *host.dcomp.borrow_mut() {
+            let _ = dc.set_rounded_clip(width, height, radius_px);
+        }
+    }
 }
 
 /// Synchronizes Layer 0 (`video_visual`) swapchain attachment and offset on the active DComp host.
@@ -2130,6 +3745,49 @@ pub fn update_active_dcomp_video_offset(offset_x: f32, offset_y: f32) {
     }
 }
 
+/// Fast GPU-only resize path used during live chromeless mirror drag: updates video swapchain,
+/// rounded clip, and HWND bounds without reallocating Layer 1 UI swapchain or rasterizing Slint
+/// on CPU every mouse tick; `atomic_resize_host_window` finalizes Layer 1 cleanly on mouse-up.
+fn live_chromeless_resize_host_window(
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    phys_w: u32,
+    phys_h: u32,
+) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let tw = phys_w.max(200);
+    let th = phys_h.max(200);
+    let fns = dcomp_win32();
+    if let Some(host) = active_host() {
+        if host.hwnd == hwnd {
+            host.suppress_wm_size_render.set(true);
+            if let Some(ref hooks) = *host.hooks.borrow() {
+                (hooks.on_resized)(tw, th, host.scale.get());
+            }
+            unsafe {
+                let _ = (fns.set_window_pos)(
+                    hwnd as *mut c_void,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    tw as i32,
+                    th as i32,
+                    SWP_NOZORDER_FLAG | SWP_NOACTIVATE_FLAG | SWP_NOREDRAW_FLAG,
+                );
+            }
+            host.suppress_wm_size_render.set(false);
+            if let Some(ref mut dc) = *host.dcomp.borrow_mut() {
+                let _ = dc.commit();
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Atomically resizes & commits Layer 1 (`ui_swapchain` + Slint) BEFORE invoking Win32
 /// `SetWindowPos(SWP_NOREDRAW | SWP_NOZORDER | SWP_NOACTIVATE)` so expanding/shrinking
 /// the Side Drawer never shows a transient torn strip.
@@ -2143,8 +3801,8 @@ pub fn atomic_resize_host_window(
     if hwnd == 0 {
         return false;
     }
-    let tw = phys_w.max(320);
-    let th = phys_h.max(400);
+    let tw = phys_w.max(200);
+    let th = phys_h.max(200);
     let fns = dcomp_win32();
     if let Some(host) = active_host() {
         if host.hwnd == hwnd {
@@ -2286,6 +3944,8 @@ pub fn query_active_dcomp_state() -> Option<(u32, u32, bool)> {
 
 /// Destroys the active DComp host cleanly (detaches visuals BEFORE closing HWND).
 pub fn shutdown_active_dcomp_host() {
+    shutdown_active_settings_win();
+    shutdown_active_hover_bar();
     proxy_state().wake_hwnd.store(0, Ordering::Release);
     if let Some(host) = ACTIVE_DCOMP_HOST.with(|c| c.borrow_mut().take()) {
         let hwnd = host.hwnd;
@@ -2300,6 +3960,1048 @@ pub fn shutdown_active_dcomp_host() {
     LAST_CREATED_SW_WINDOW.with(|c| {
         *c.borrow_mut() = None;
     });
+}
+
+// ============================================================================
+// OWNED FLOATING APPLE HIG HOVER BAR WINDOW (ABOVE IPHONE SCREEN)
+// ============================================================================
+
+const HOVER_BAR_CLOSED_H_LOG: f32 = 44.0; // 36px floating capsule + 8px transparent hover bridge
+const HOVER_BAR_OPEN_H_LOG: f32 = 176.0;  // 36px capsule + 8px gap + 132px popover area
+const HOVER_BAR_CAPSULE_H_LOG: f32 = 36.0;
+const HOVER_BAR_GAP_LOG: f32 = 8.0;
+
+fn render_hover_bar_ui_if_needed(bar: &HoverBarHostState, force_upload: bool) {
+    let mut rendered = false;
+    bar.sw_window.draw_if_needed(|renderer| {
+        if let Some(ref mut dc) = *bar.dcomp.borrow_mut() {
+            let (pixels, w, _) = dc.ui_pixels_mut();
+            renderer.render(pixels, w as usize);
+            rendered = true;
+        }
+    });
+    if rendered || force_upload {
+        if let Some(ref mut dc) = *bar.dcomp.borrow_mut() {
+            let _ = dc.upload_and_present_ui(false);
+        }
+    }
+}
+
+unsafe extern "system" fn hover_bar_wnd_proc(
+    hwnd_ptr: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    let fns = dcomp_win32();
+    let def_proc = || (fns.def_window_proc_w)(hwnd_ptr, msg, wparam, lparam);
+    let Some(bar) = active_hover_bar() else {
+        return def_proc();
+    };
+    if bar.hwnd != hwnd_ptr as isize {
+        return def_proc();
+    }
+    match msg {
+        WM_NCCALCSIZE_MSG => {
+            if wparam != 0 {
+                return 0;
+            }
+            def_proc()
+        }
+        WM_ERASEBKGND_MSG => 1,
+        WM_MOUSEACTIVATE_MSG => MA_NOACTIVATE_VAL,
+        WM_PAINT_MSG => {
+            let _ = (fns.validate_rect)(hwnd_ptr, std::ptr::null());
+            bar.sw_window.request_redraw();
+            0
+        }
+        WM_SETCURSOR_MSG => {
+            let arrow = (fns.load_cursor_w)(std::ptr::null_mut(), 32512usize as *const u16);
+            if !arrow.is_null() {
+                let _ = (fns.set_cursor)(arrow);
+                return 1;
+            }
+            def_proc()
+        }
+        WM_MOUSEMOVE_MSG => {
+            if bar.dragging.get() {
+                let mut cur = PtWin32::default();
+                let _ = (fns.get_cursor_pos)(&mut cur);
+                let (scx, scy) = bar.drag_start_cursor.get();
+                let dx = cur.x - scx;
+                let dy = cur.y - scy;
+                let (ox, oy) = bar.drag_start_owner.get();
+                let (bx, by) = bar.drag_start_bar.get();
+                let _ = (fns.set_window_pos)(
+                    bar.owner_hwnd as *mut c_void,
+                    std::ptr::null_mut(),
+                    ox + dx,
+                    oy + dy,
+                    0,
+                    0,
+                    SWP_NOSIZE_FLAG | SWP_NOZORDER_FLAG | SWP_NOACTIVATE_FLAG,
+                );
+                let _ = (fns.set_window_pos)(
+                    hwnd_ptr,
+                    std::ptr::null_mut(),
+                    bx + dx,
+                    by + dy,
+                    0,
+                    0,
+                    SWP_NOSIZE_FLAG | SWP_NOZORDER_FLAG | SWP_NOACTIVATE_FLAG,
+                );
+                bar.last_x.set(bx + dx);
+                bar.last_y.set(by + dy);
+                return 0;
+            }
+            if !bar.mouse_tracked.get() {
+                if let Some(tme) = fns.track_mouse_event {
+                    let mut evt = TrackMouseEvtWin32 {
+                        cb_size: std::mem::size_of::<TrackMouseEvtWin32>() as u32,
+                        dw_flags: TME_LEAVE_FLAG,
+                        hwnd_track: hwnd_ptr,
+                        dw_hover_time: 0,
+                    };
+                    if tme(&mut evt) != 0 {
+                        bar.mouse_tracked.set(true);
+                    }
+                }
+            }
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let s = bar.scale.get();
+            bar.sw_window.dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(cx as f32 / s, cy as f32 / s),
+            });
+            0
+        }
+        WM_MOUSELEAVE_MSG => {
+            bar.mouse_tracked.set(false);
+            bar.sw_window.dispatch_event(WindowEvent::PointerExited);
+            0
+        }
+        WM_LBUTTONDOWN_MSG => {
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let s = bar.scale.get();
+            let lx = cx as f32 / s;
+            let ly = cy as f32 / s;
+            let lw = (bar.width_px.get() as f32) / s;
+            // Open center drag surface between traffic lights (x < 72) and trailing 5 icons (x > lw - 156)
+            if ly >= 0.0 && ly <= HOVER_BAR_CAPSULE_H_LOG && lx >= 72.0 && lx <= (lw - 156.0).max(76.0) {
+                let mut cur = PtWin32::default();
+                let _ = (fns.get_cursor_pos)(&mut cur);
+                let mut ow = RectWin32::default();
+                let mut bw = RectWin32::default();
+                let _ = (fns.get_window_rect)(bar.owner_hwnd as *mut c_void, &mut ow);
+                let _ = (fns.get_window_rect)(hwnd_ptr, &mut bw);
+                bar.dragging.set(true);
+                bar.drag_start_cursor.set((cur.x, cur.y));
+                bar.drag_start_owner.set((ow.left, ow.top));
+                bar.drag_start_bar.set((bw.left, bw.top));
+                let _ = (fns.set_capture)(hwnd_ptr);
+                return 0;
+            }
+            let _ = (fns.set_capture)(hwnd_ptr);
+            bar.sw_window.dispatch_event(WindowEvent::PointerPressed {
+                position: LogicalPosition::new(lx, ly),
+                button: PointerEventButton::Left,
+            });
+            0
+        }
+        WM_LBUTTONUP_MSG => {
+            if bar.dragging.replace(false) {
+                let _ = (fns.release_capture)();
+                if bar.owner_hwnd != 0 {
+                    let _ = (fns.set_focus)(bar.owner_hwnd as *mut c_void);
+                }
+                return 0;
+            }
+            let _ = (fns.release_capture)();
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let s = bar.scale.get();
+            bar.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(cx as f32 / s, cy as f32 / s),
+                button: PointerEventButton::Left,
+            });
+            if bar.owner_hwnd != 0 && !is_settings_win_visible() {
+                let _ = (fns.set_focus)(bar.owner_hwnd as *mut c_void);
+            }
+            0
+        }
+        WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG | WM_KEYUP_MSG | WM_SYSKEYUP_MSG | WM_CHAR_MSG => {
+            if let Some(host) = active_host() {
+                let consumed = host
+                    .hooks
+                    .borrow()
+                    .as_ref()
+                    .map(|h| (h.on_key_event)(msg, wparam, lparam))
+                    .unwrap_or(false);
+                if consumed {
+                    return 0;
+                }
+            }
+            if matches!(msg, WM_SYSKEYDOWN_MSG | WM_SYSKEYUP_MSG) && (wparam & 0xFFFF) == 0x73 {
+                def_proc()
+            } else {
+                0
+            }
+        }
+        WM_CAPTURECHANGED_MSG => {
+            bar.dragging.set(false);
+            0
+        }
+        _ => def_proc(),
+    }
+}
+
+/// Creates the separate owned, fully transparent floating Apple HIG Hover Bar HWND above `owner_hwnd`.
+pub fn create_hover_bar_host(
+    owner_hwnd: isize,
+    gpu: Arc<LiveD3d11Gpu>,
+) -> Result<isize, String> {
+    if owner_hwnd == 0 {
+        return Err("owner_hwnd must be non-zero".to_string());
+    }
+    let sw_win = LAST_CREATED_SW_WINDOW
+        .with(|c| c.borrow().clone())
+        .ok_or_else(|| "HoverBarWindow MinimalSoftwareWindow missing; call bar.show() first".to_string())?;
+    let fns = dcomp_win32();
+    let class_w: Vec<u16> = "iPhoneLinkFloatingHoverBar\0".encode_utf16().collect();
+    let title_w: Vec<u16> = "\0".encode_utf16().collect();
+
+    let scale = if let Some(f_dpi) = fns.get_dpi_for_window {
+        let d = unsafe { f_dpi(owner_hwnd as *mut c_void) };
+        if d >= 48 { (d as f32) / 96.0 } else { 1.0 }
+    } else {
+        1.0
+    };
+    let init_w = (336.0 * scale).round().max(260.0) as u32;
+    let init_h = (HOVER_BAR_CLOSED_H_LOG * scale).round().max(36.0) as u32;
+
+    let hwnd_ptr = unsafe {
+        let h_inst = (fns.get_module_handle_w)(std::ptr::null());
+        let wcx = WndClassExHost {
+            cb_size: std::mem::size_of::<WndClassExHost>() as u32,
+            style: 0,
+            lpfn_wnd_proc: hover_bar_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: (fns.load_cursor_w)(std::ptr::null_mut(), 32512usize as *const u16),
+            h_br_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_w.as_ptr(),
+            h_icon_sm: std::ptr::null_mut(),
+        };
+        let _ = (fns.register_class_ex_w)(&wcx);
+        // Pure WS_POPUP + WS_EX_NOREDIRECTIONBITMAP + WS_EX_TOOLWINDOW (zero DWM frame, 100% alpha transparent)
+        (fns.create_window_ex_w)(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP_FLAG,
+            -32000,
+            -32000,
+            init_w as i32,
+            init_h as i32,
+            owner_hwnd as *mut c_void,
+            std::ptr::null_mut(),
+            h_inst,
+            std::ptr::null_mut(),
+        )
+    };
+    if hwnd_ptr.is_null() {
+        return Err("CreateWindowExW(iPhoneLinkFloatingHoverBar) failed".to_string());
+    }
+    let hwnd = hwnd_ptr as isize;
+    let shared_dev = active_host()
+        .and_then(|h| h.dcomp.borrow().as_ref().and_then(|d| d.clone_dcomp_device()));
+    let dcomp = match DcompPresenter::new_with_shared_device(hwnd, gpu, shared_dev, init_w, init_h) {
+        Ok(d) => d,
+        Err(e) => {
+            unsafe {
+                let _ = (fns.destroy_window)(hwnd_ptr);
+            }
+            return Err(e);
+        }
+    };
+
+    let bar = Rc::new(HoverBarHostState {
+        hwnd,
+        owner_hwnd,
+        sw_window: sw_win.clone(),
+        dcomp: RefCell::new(Some(dcomp)),
+        scale: Cell::new(scale),
+        visible: Cell::new(false),
+        more_open: Cell::new(false),
+        mouse_tracked: Cell::new(false),
+        dragging: Cell::new(false),
+        drag_start_cursor: Cell::new((0, 0)),
+        drag_start_owner: Cell::new((0, 0)),
+        drag_start_bar: Cell::new((0, 0)),
+        last_x: Cell::new(-32000),
+        last_y: Cell::new(-32000),
+        width_px: Cell::new(init_w),
+        height_px: Cell::new(init_h),
+    });
+    ACTIVE_HOVER_BAR.with(|c| {
+        *c.borrow_mut() = Some(bar.clone());
+    });
+    sw_win.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    sw_win.set_size(PhysicalSize::new(init_w, init_h));
+    sw_win.request_redraw();
+    render_hover_bar_ui_if_needed(&bar, true);
+    Ok(hwnd)
+}
+
+fn compute_hover_bar_rect_for_owner(bar: &HoverBarHostState) -> (i32, i32, u32, u32, f32) {
+    let fns = dcomp_win32();
+    let owner_ptr = bar.owner_hwnd as *mut c_void;
+    let scale = if let Some(f_dpi) = fns.get_dpi_for_window {
+        let d = unsafe { f_dpi(owner_ptr) };
+        if d >= 48 { (d as f32) / 96.0 } else { bar.scale.get() }
+    } else {
+        bar.scale.get()
+    };
+    let mut ow = RectWin32::default();
+    unsafe {
+        let _ = (fns.get_window_rect)(owner_ptr, &mut ow);
+    }
+    let owner_w = (ow.right - ow.left).max(200);
+    let min_w = (260.0 * scale).round() as i32;
+    let max_w = (400.0 * scale).round() as i32;
+    let bar_w = owner_w.clamp(min_w, max_w) as u32;
+    let h_log = if bar.more_open.get() {
+        HOVER_BAR_OPEN_H_LOG
+    } else {
+        HOVER_BAR_CLOSED_H_LOG
+    };
+    let bar_h = (h_log * scale).round().max(36.0) as u32;
+    let closed_h = ((HOVER_BAR_CAPSULE_H_LOG + HOVER_BAR_GAP_LOG) * scale).round() as i32;
+
+    let mut work_top = 0i32;
+    unsafe {
+        let hmon = (fns.monitor_from_window)(owner_ptr, MONITOR_DEFAULTTONEAREST_VAL);
+        if !hmon.is_null() {
+            let mut mi = MonitorInfoWin32 {
+                cb_size: std::mem::size_of::<MonitorInfoWin32>() as u32,
+                rc_monitor: RectWin32::default(),
+                rc_work: RectWin32::default(),
+                dw_flags: 0,
+            };
+            if (fns.get_monitor_info_w)(hmon, &mut mi) != 0 {
+                work_top = mi.rc_work.top;
+            }
+        }
+    }
+
+    let x = ow.left + (owner_w - (bar_w as i32)) / 2;
+    let ideal_y = ow.top - closed_h;
+    let y = if ideal_y < work_top {
+        work_top + (6.0 * scale).round() as i32
+    } else {
+        ideal_y
+    };
+    (x, y, bar_w, bar_h, scale)
+}
+
+pub fn reposition_hover_bar_above_owner() {
+    let Some(bar) = active_hover_bar() else { return };
+    let (x, y, bw, bh, scale) = compute_hover_bar_rect_for_owner(&bar);
+    let size_changed = bar.width_px.get() != bw || bar.height_px.get() != bh;
+    let pos_changed = bar.last_x.get() != x || bar.last_y.get() != y;
+    let scale_changed = (bar.scale.get() - scale).abs() > 0.01;
+    if !size_changed && !pos_changed && !scale_changed {
+        return;
+    }
+    if scale_changed {
+        bar.scale.set(scale);
+        bar.sw_window
+            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+    }
+    if size_changed {
+        if let Some(ref mut dc) = *bar.dcomp.borrow_mut() {
+            let _ = dc.resize_ui(bw, bh);
+        }
+        bar.width_px.set(bw);
+        bar.height_px.set(bh);
+        bar.sw_window.set_size(PhysicalSize::new(bw, bh));
+        bar.sw_window.request_redraw();
+        render_hover_bar_ui_if_needed(&bar, true);
+    }
+    bar.last_x.set(x);
+    bar.last_y.set(y);
+    unsafe {
+        let _ = (dcomp_win32().set_window_pos)(
+            bar.hwnd as *mut c_void,
+            std::ptr::null_mut(),
+            x,
+            y,
+            bw as i32,
+            bh as i32,
+            SWP_NOZORDER_FLAG | SWP_NOACTIVATE_FLAG | SWP_NOREDRAW_FLAG,
+        );
+    }
+    if size_changed {
+        if let Some(ref mut dc) = *bar.dcomp.borrow_mut() {
+            let _ = dc.commit();
+        }
+    }
+}
+
+pub fn set_hover_bar_more_open(open: bool) {
+    let Some(bar) = active_hover_bar() else { return };
+    if bar.more_open.get() == open {
+        return;
+    }
+    bar.more_open.set(open);
+    if bar.visible.get() {
+        reposition_hover_bar_above_owner();
+    }
+}
+
+pub fn set_hover_bar_visible(visible: bool) {
+    let Some(bar) = active_hover_bar() else { return };
+    if bar.visible.get() == visible {
+        if visible {
+            reposition_hover_bar_above_owner();
+        }
+        return;
+    }
+    let fns = dcomp_win32();
+    if visible {
+        reposition_hover_bar_above_owner();
+        bar.sw_window.request_redraw();
+        render_hover_bar_ui_if_needed(&bar, true);
+        unsafe {
+            let _ = (fns.show_window)(bar.hwnd as *mut c_void, SW_SHOWNOACTIVATE_FLAG);
+        }
+        bar.visible.set(true);
+    } else {
+        bar.visible.set(false);
+        bar.more_open.set(false);
+        bar.dragging.set(false);
+        unsafe {
+            let _ = (fns.show_window)(bar.hwnd as *mut c_void, SW_HIDE_FLAG);
+        }
+    }
+}
+
+pub fn is_hover_bar_visible() -> bool {
+    active_hover_bar().map(|b| b.visible.get()).unwrap_or(false)
+}
+
+pub fn is_hover_bar_dragging() -> bool {
+    active_hover_bar().map(|b| b.dragging.get()).unwrap_or(false)
+}
+
+/// Checks live screen cursor position against the floating hover bar rect and the top trigger
+/// strip of `owner_hwnd`, returning `(in_bar, in_owner_top_strip)`.
+pub fn is_cursor_in_hover_bar_or_top_trigger(owner_hwnd: isize, top_strip_log: f32) -> (bool, bool) {
+    if owner_hwnd == 0 {
+        return (false, false);
+    }
+    let fns = dcomp_win32();
+    let mut pt = PtWin32::default();
+    let mut ow = RectWin32::default();
+    unsafe {
+        if (fns.get_cursor_pos)(&mut pt) == 0 {
+            return (false, false);
+        }
+        if (fns.get_window_rect)(owner_hwnd as *mut c_void, &mut ow) == 0 {
+            return (false, false);
+        }
+    }
+    let scale = if let Some(f_dpi) = fns.get_dpi_for_window {
+        let d = unsafe { f_dpi(owner_hwnd as *mut c_void) };
+        if d >= 48 { (d as f32) / 96.0 } else { 1.0 }
+    } else {
+        1.0
+    };
+    let strip_px = (top_strip_log * scale).round() as i32;
+    let in_owner_top = pt.x >= ow.left
+        && pt.x <= ow.right
+        && pt.y >= ow.top
+        && pt.y <= ow.top + strip_px;
+
+    let in_bar = if let Some(bar) = active_hover_bar() {
+        if bar.visible.get() {
+            let mut br = RectWin32::default();
+            unsafe {
+                (fns.get_window_rect)(bar.hwnd as *mut c_void, &mut br) != 0
+                    && pt.x >= br.left
+                    && pt.x <= br.right
+                    && pt.y >= br.top
+                    && pt.y <= br.bottom
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    (in_bar, in_owner_top)
+}
+
+pub fn flush_active_hover_bar_ui_frame() {
+    if let Some(bar) = active_hover_bar() {
+        if bar.visible.get() {
+            slint::platform::update_timers_and_animations();
+            render_hover_bar_ui_if_needed(&bar, false);
+        }
+    }
+}
+
+pub fn shutdown_active_hover_bar() {
+    if let Some(bar) = ACTIVE_HOVER_BAR.with(|c| c.borrow_mut().take()) {
+        let hwnd = bar.hwnd;
+        *bar.dcomp.borrow_mut() = None;
+        if hwnd != 0 {
+            unsafe {
+                let _ = (dcomp_win32().destroy_window)(hwnd as *mut c_void);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// STANDALONE OWNED APPLE SYSTEM SETTINGS WINDOW (NEVER RESIZES PHONE WINDOW)
+// ============================================================================
+
+const SETTINGS_WIN_W_LOG: f32 = 360.0;
+const SETTINGS_WIN_H_LOG: f32 = 620.0;
+
+fn render_settings_ui_if_needed(swin: &SettingsHostState, force_upload: bool) {
+    let mut rendered = false;
+    swin.sw_window.draw_if_needed(|renderer| {
+        if let Some(ref mut dc) = *swin.dcomp.borrow_mut() {
+            let (pixels, w, _) = dc.ui_pixels_mut();
+            renderer.render(pixels, w as usize);
+            rendered = true;
+        }
+    });
+    if rendered || force_upload {
+        if let Some(ref mut dc) = *swin.dcomp.borrow_mut() {
+            let _ = dc.upload_and_present_ui(false);
+        }
+    }
+}
+
+fn dispatch_settings_key_msg(swin: &SettingsHostState, msg: u32, wparam: usize, lparam: isize) {
+    let fns = dcomp_win32();
+    let ctrl = unsafe { ((fns.get_key_state)(0x11) as u16 & 0x8000) != 0 };
+    match msg {
+        WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG => {
+            if let Some(text) = vk_to_slint_text(wparam & 0xFFFF, ctrl, false) {
+                swin.sw_window.dispatch_event(WindowEvent::KeyPressed { text });
+            }
+        }
+        WM_KEYUP_MSG | WM_SYSKEYUP_MSG => {
+            if let Some(text) = vk_to_slint_text(wparam & 0xFFFF, ctrl, true) {
+                swin.sw_window.dispatch_event(WindowEvent::KeyReleased { text });
+            }
+        }
+        WM_CHAR_MSG => {
+            let code = (wparam & 0xFFFF) as u32;
+            if let Some(ch) = char::from_u32(code) {
+                if !ch.is_control() && !ctrl {
+                    let mut buf = [0u8; 4];
+                    let s = SharedString::from(ch.encode_utf8(&mut buf) as &str);
+                    swin.sw_window.dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+                    swin.sw_window.dispatch_event(WindowEvent::KeyReleased { text: s });
+                }
+            }
+        }
+        _ => {
+            let _ = lparam;
+        }
+    }
+}
+
+unsafe extern "system" fn settings_win_wnd_proc(
+    hwnd_ptr: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    let fns = dcomp_win32();
+    let def_proc = || (fns.def_window_proc_w)(hwnd_ptr, msg, wparam, lparam);
+    let Some(swin) = active_settings_win() else {
+        return def_proc();
+    };
+    if swin.hwnd != hwnd_ptr as isize {
+        return def_proc();
+    }
+    match msg {
+        WM_NCCALCSIZE_MSG => {
+            if wparam != 0 {
+                return 0;
+            }
+            def_proc()
+        }
+        WM_ERASEBKGND_MSG => 1,
+        WM_PAINT_MSG => {
+            let _ = (fns.validate_rect)(hwnd_ptr, std::ptr::null());
+            swin.sw_window.request_redraw();
+            0
+        }
+        WM_SETCURSOR_MSG => {
+            let arrow = (fns.load_cursor_w)(std::ptr::null_mut(), 32512usize as *const u16);
+            if !arrow.is_null() {
+                let _ = (fns.set_cursor)(arrow);
+                return 1;
+            }
+            def_proc()
+        }
+        WM_ACTIVATE_MSG => {
+            let active = (wparam & 0xFFFF) != 0;
+            if active {
+                let _ = (fns.set_focus)(hwnd_ptr);
+            } else {
+                swin.dragging.set(false);
+                if swin.pointer_down.replace(false) {
+                    let (lx, ly) = swin.last_pointer_log.get();
+                    swin.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                        position: LogicalPosition::new(lx, ly),
+                        button: PointerEventButton::Left,
+                    });
+                    swin.sw_window.dispatch_event(WindowEvent::PointerExited);
+                }
+            }
+            swin.sw_window.dispatch_event(WindowEvent::WindowActiveChanged(active));
+            def_proc()
+        }
+        WM_MOUSEMOVE_MSG => {
+            if swin.dragging.get() {
+                let mut cur = PtWin32::default();
+                let _ = (fns.get_cursor_pos)(&mut cur);
+                let (scx, scy) = swin.drag_start_cursor.get();
+                let (wx, wy) = swin.drag_start_win.get();
+                let _ = (fns.set_window_pos)(
+                    hwnd_ptr,
+                    std::ptr::null_mut(),
+                    wx + (cur.x - scx),
+                    wy + (cur.y - scy),
+                    0,
+                    0,
+                    SWP_NOSIZE_FLAG | SWP_NOZORDER_FLAG | SWP_NOACTIVATE_FLAG,
+                );
+                return 0;
+            }
+            if !swin.mouse_tracked.get() {
+                if let Some(tme) = fns.track_mouse_event {
+                    let mut evt = TrackMouseEvtWin32 {
+                        cb_size: std::mem::size_of::<TrackMouseEvtWin32>() as u32,
+                        dw_flags: TME_LEAVE_FLAG,
+                        hwnd_track: hwnd_ptr,
+                        dw_hover_time: 0,
+                    };
+                    if tme(&mut evt) != 0 {
+                        swin.mouse_tracked.set(true);
+                    }
+                }
+            }
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let s = swin.scale.get();
+            let lx = cx as f32 / s;
+            let ly = cy as f32 / s;
+            swin.last_pointer_log.set((lx, ly));
+            swin.sw_window.dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(lx, ly),
+            });
+            0
+        }
+        WM_MOUSELEAVE_MSG => {
+            swin.mouse_tracked.set(false);
+            swin.sw_window.dispatch_event(WindowEvent::PointerExited);
+            0
+        }
+        WM_LBUTTONDOWN_MSG => {
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let s = swin.scale.get();
+            let lx = cx as f32 / s;
+            let ly = cy as f32 / s;
+            swin.last_pointer_log.set((lx, ly));
+            let lw = (swin.width_px.get() as f32) / s;
+            // Drag Settings window cleanly by its 42px Apple header (outside close button on right)
+            if ly >= 0.0 && ly <= 42.0 && lx < (lw - 44.0).max(40.0) {
+                let mut cur = PtWin32::default();
+                let mut wr = RectWin32::default();
+                let _ = (fns.get_cursor_pos)(&mut cur);
+                let _ = (fns.get_window_rect)(hwnd_ptr, &mut wr);
+                swin.dragging.set(true);
+                swin.drag_start_cursor.set((cur.x, cur.y));
+                swin.drag_start_win.set((wr.left, wr.top));
+                let _ = (fns.set_capture)(hwnd_ptr);
+                return 0;
+            }
+            swin.pointer_down.set(true);
+            let _ = (fns.set_capture)(hwnd_ptr);
+            swin.sw_window.dispatch_event(WindowEvent::PointerPressed {
+                position: LogicalPosition::new(lx, ly),
+                button: PointerEventButton::Left,
+            });
+            0
+        }
+        WM_LBUTTONUP_MSG => {
+            if swin.dragging.replace(false) {
+                swin.releasing_capture.set(true);
+                let _ = (fns.release_capture)();
+                swin.releasing_capture.set(false);
+                return 0;
+            }
+            swin.pointer_down.set(false);
+            swin.releasing_capture.set(true);
+            let _ = (fns.release_capture)();
+            swin.releasing_capture.set(false);
+            let cx = (lparam & 0xFFFF) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let s = swin.scale.get();
+            let lx = cx as f32 / s;
+            let ly = cy as f32 / s;
+            swin.last_pointer_log.set((lx, ly));
+            swin.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(lx, ly),
+                button: PointerEventButton::Left,
+            });
+            0
+        }
+        WM_CAPTURECHANGED_MSG => {
+            swin.dragging.set(false);
+            if !swin.releasing_capture.get() && swin.pointer_down.replace(false) {
+                let (lx, ly) = swin.last_pointer_log.get();
+                swin.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                    position: LogicalPosition::new(lx, ly),
+                    button: PointerEventButton::Left,
+                });
+                swin.sw_window.dispatch_event(WindowEvent::PointerExited);
+            }
+            0
+        }
+        WM_CANCELMODE_MSG => {
+            swin.dragging.set(false);
+            if swin.pointer_down.replace(false) {
+                let (lx, ly) = swin.last_pointer_log.get();
+                swin.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                    position: LogicalPosition::new(lx, ly),
+                    button: PointerEventButton::Left,
+                });
+                swin.sw_window.dispatch_event(WindowEvent::PointerExited);
+            }
+            def_proc()
+        }
+        WM_MOUSEWHEEL_MSG | WM_MOUSEHWHEEL_MSG => {
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = PtWin32 { x: sx, y: sy };
+            let _ = (fns.screen_to_client)(hwnd_ptr, &mut pt);
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            let is_horiz = msg == WM_MOUSEHWHEEL_MSG;
+            let s = swin.scale.get();
+            let notch = (delta as f32 / 120.0) * 60.0;
+            swin.sw_window.dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(pt.x as f32 / s, pt.y as f32 / s),
+                delta_x: if is_horiz { -notch } else { 0.0 },
+                delta_y: if is_horiz { 0.0 } else { notch },
+            });
+            0
+        }
+        WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG | WM_KEYUP_MSG | WM_SYSKEYUP_MSG | WM_CHAR_MSG => {
+            if msg == WM_KEYDOWN_MSG && (wparam & 0xFFFF) == 0x1B {
+                // Escape closes standalone Settings window cleanly
+                if let Some(ref cb) = *swin.on_close_cb.borrow() {
+                    cb();
+                } else {
+                    set_settings_win_visible(false);
+                }
+                return 0;
+            }
+            if msg == WM_SYSKEYDOWN_MSG && (wparam & 0xFFFF) != 0x73 {
+                if let Some(host) = active_host() {
+                    let consumed = host
+                        .hooks
+                        .borrow()
+                        .as_ref()
+                        .map(|h| (h.on_key_event)(msg, wparam, lparam))
+                        .unwrap_or(false);
+                    if consumed {
+                        return 0;
+                    }
+                }
+            }
+            dispatch_settings_key_msg(&swin, msg, wparam, lparam);
+            0
+        }
+        WM_CLOSE_MSG => {
+            if let Some(ref cb) = *swin.on_close_cb.borrow() {
+                cb();
+            } else {
+                set_settings_win_visible(false);
+            }
+            0
+        }
+        _ => def_proc(),
+    }
+}
+
+/// Creates the separate owned Apple System Settings HWND so opening Settings never resizes
+/// or breaks the chromeless rounded iPhone window.
+pub fn create_settings_win_host(
+    owner_hwnd: isize,
+    gpu: Arc<LiveD3d11Gpu>,
+    on_close_cb: Box<dyn Fn()>,
+) -> Result<isize, String> {
+    if owner_hwnd == 0 {
+        return Err("owner_hwnd must be non-zero".to_string());
+    }
+    let sw_win = LAST_CREATED_SW_WINDOW
+        .with(|c| c.borrow().clone())
+        .ok_or_else(|| "SettingsWindow MinimalSoftwareWindow missing; call settings.show() first".to_string())?;
+    let fns = dcomp_win32();
+    let class_w: Vec<u16> = "iPhoneLinkSettingsWindow\0".encode_utf16().collect();
+    let title_w: Vec<u16> = "iPhone Link Settings\0".encode_utf16().collect();
+
+    let scale = if let Some(f_dpi) = fns.get_dpi_for_window {
+        let d = unsafe { f_dpi(owner_hwnd as *mut c_void) };
+        if d >= 48 { (d as f32) / 96.0 } else { 1.0 }
+    } else {
+        1.0
+    };
+    let init_w = (SETTINGS_WIN_W_LOG * scale).round().max(320.0) as u32;
+    let init_h = (SETTINGS_WIN_H_LOG * scale).round().max(480.0) as u32;
+
+    let hwnd_ptr = unsafe {
+        let h_inst = (fns.get_module_handle_w)(std::ptr::null());
+        let wcx = WndClassExHost {
+            cb_size: std::mem::size_of::<WndClassExHost>() as u32,
+            style: 0,
+            lpfn_wnd_proc: settings_win_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: (fns.load_cursor_w)(std::ptr::null_mut(), 32512usize as *const u16),
+            h_br_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_w.as_ptr(),
+            h_icon_sm: std::ptr::null_mut(),
+        };
+        let _ = (fns.register_class_ex_w)(&wcx);
+        (fns.create_window_ex_w)(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP_FLAG | WS_SYSMENU_FLAG,
+            -32000,
+            -32000,
+            init_w as i32,
+            init_h as i32,
+            owner_hwnd as *mut c_void,
+            std::ptr::null_mut(),
+            h_inst,
+            std::ptr::null_mut(),
+        )
+    };
+    if hwnd_ptr.is_null() {
+        return Err("CreateWindowExW(iPhoneLinkSettingsWindow) failed".to_string());
+    }
+    let hwnd = hwnd_ptr as isize;
+
+    // Native Windows 11 smooth rounded corners + drop shadow, clean flat opaque Apple surface
+    if let Some(set_attr) = dwm_api_fns().set_attr {
+        unsafe {
+            let corner = DWMWCP_ROUND;
+            let _ = set_attr(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let backdrop = DWMSBT_NONE;
+            let _ = set_attr(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let dark_imm = 1i32;
+            let _ = set_attr(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_imm as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    let shared_dev = active_host()
+        .and_then(|h| h.dcomp.borrow().as_ref().and_then(|d| d.clone_dcomp_device()));
+    let dcomp = match DcompPresenter::new_with_shared_device(hwnd, gpu, shared_dev, init_w, init_h) {
+        Ok(d) => d,
+        Err(e) => {
+            unsafe {
+                let _ = (fns.destroy_window)(hwnd_ptr);
+            }
+            return Err(e);
+        }
+    };
+
+    let swin = Rc::new(SettingsHostState {
+        hwnd,
+        owner_hwnd,
+        sw_window: sw_win.clone(),
+        dcomp: RefCell::new(Some(dcomp)),
+        scale: Cell::new(scale),
+        visible: Cell::new(false),
+        mouse_tracked: Cell::new(false),
+        dragging: Cell::new(false),
+        pointer_down: Cell::new(false),
+        releasing_capture: Cell::new(false),
+        last_pointer_log: Cell::new((0.0, 0.0)),
+        drag_start_cursor: Cell::new((0, 0)),
+        drag_start_win: Cell::new((0, 0)),
+        width_px: Cell::new(init_w),
+        height_px: Cell::new(init_h),
+        on_close_cb: RefCell::new(Some(on_close_cb)),
+    });
+    ACTIVE_SETTINGS_WIN.with(|c| {
+        *c.borrow_mut() = Some(swin.clone());
+    });
+    sw_win.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    sw_win.set_size(PhysicalSize::new(init_w, init_h));
+    sw_win.request_redraw();
+    render_settings_ui_if_needed(&swin, true);
+    Ok(hwnd)
+}
+
+pub fn set_settings_win_visible(visible: bool) {
+    let Some(swin) = active_settings_win() else { return };
+    let fns = dcomp_win32();
+    if visible {
+        let owner_ptr = swin.owner_hwnd as *mut c_void;
+        let scale = if let Some(f_dpi) = fns.get_dpi_for_window {
+            let d = unsafe { f_dpi(owner_ptr) };
+            if d >= 48 { (d as f32) / 96.0 } else { swin.scale.get() }
+        } else {
+            swin.scale.get()
+        };
+        if (swin.scale.get() - scale).abs() > 0.01 {
+            swin.scale.set(scale);
+            swin.sw_window
+                .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        }
+        let mut ow = RectWin32::default();
+        let mut work = RectWin32 { left: 0, top: 0, right: 1920, bottom: 1040 };
+        unsafe {
+            let _ = (fns.get_window_rect)(owner_ptr, &mut ow);
+            let hmon = (fns.monitor_from_window)(owner_ptr, MONITOR_DEFAULTTONEAREST_VAL);
+            if !hmon.is_null() {
+                let mut mi = MonitorInfoWin32 {
+                    cb_size: std::mem::size_of::<MonitorInfoWin32>() as u32,
+                    rc_monitor: RectWin32::default(),
+                    rc_work: RectWin32::default(),
+                    dw_flags: 0,
+                };
+                if (fns.get_monitor_info_w)(hmon, &mut mi) != 0 {
+                    work = mi.rc_work;
+                }
+            }
+        }
+        let bw = (SETTINGS_WIN_W_LOG * scale).round().max(320.0) as u32;
+        let max_h = ((work.bottom - work.top) - (24.0 * scale).round() as i32).max(420) as u32;
+        let bh = ((SETTINGS_WIN_H_LOG * scale).round().max(480.0) as u32).min(max_h);
+        let gap = (12.0 * scale).round() as i32;
+        let prefer_right = ow.right + gap;
+        let x = if prefer_right + (bw as i32) <= work.right {
+            prefer_right
+        } else if ow.left - gap - (bw as i32) >= work.left {
+            ow.left - gap - (bw as i32)
+        } else {
+            (work.right - (bw as i32) - gap).max(work.left)
+        };
+        let y = ow.top.clamp(work.top + gap, (work.bottom - (bh as i32) - gap).max(work.top));
+
+        if swin.width_px.get() != bw || swin.height_px.get() != bh {
+            if let Some(ref mut dc) = *swin.dcomp.borrow_mut() {
+                let _ = dc.resize_ui(bw, bh);
+            }
+            swin.width_px.set(bw);
+            swin.height_px.set(bh);
+            swin.sw_window.set_size(PhysicalSize::new(bw, bh));
+        }
+        swin.sw_window.request_redraw();
+        render_settings_ui_if_needed(&swin, true);
+        unsafe {
+            let _ = (fns.set_window_pos)(
+                swin.hwnd as *mut c_void,
+                std::ptr::null_mut(),
+                x,
+                y,
+                bw as i32,
+                bh as i32,
+                SWP_NOZORDER_FLAG,
+            );
+            let _ = (fns.show_window)(swin.hwnd as *mut c_void, SW_SHOW_FLAG);
+        }
+        swin.visible.set(true);
+    } else {
+        swin.visible.set(false);
+        swin.dragging.set(false);
+        if swin.pointer_down.replace(false) {
+            swin.releasing_capture.set(true);
+            unsafe {
+                let _ = (fns.release_capture)();
+            }
+            swin.releasing_capture.set(false);
+            let (lx, ly) = swin.last_pointer_log.get();
+            swin.sw_window.dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(lx, ly),
+                button: PointerEventButton::Left,
+            });
+            swin.sw_window.dispatch_event(WindowEvent::PointerExited);
+        }
+        unsafe {
+            let _ = (fns.show_window)(swin.hwnd as *mut c_void, SW_HIDE_FLAG);
+            if swin.owner_hwnd != 0 {
+                let _ = (fns.set_focus)(swin.owner_hwnd as *mut c_void);
+            }
+        }
+    }
+}
+
+pub fn is_settings_win_visible() -> bool {
+    active_settings_win().map(|s| s.visible.get()).unwrap_or(false)
+}
+
+pub fn flush_active_settings_ui_frame() {
+    if let Some(swin) = active_settings_win() {
+        if swin.visible.get() {
+            slint::platform::update_timers_and_animations();
+            render_settings_ui_if_needed(&swin, false);
+        }
+    }
+}
+
+pub fn shutdown_active_settings_win() {
+    if let Some(swin) = ACTIVE_SETTINGS_WIN.with(|c| c.borrow_mut().take()) {
+        let hwnd = swin.hwnd;
+        *swin.on_close_cb.borrow_mut() = None;
+        *swin.dcomp.borrow_mut() = None;
+        if hwnd != 0 {
+            unsafe {
+                let _ = (dcomp_win32().destroy_window)(hwnd as *mut c_void);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

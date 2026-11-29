@@ -4,6 +4,7 @@
 //! HTTP/2 + binary RemoteXPC `DisplayService` (`startmediastream` / `stopmediastream`)
 //! -> RFC 7798 HEVC RTP depacketizer + RTCP RCTL/RR/PLI feedback loop.
 
+use idevice::IdeviceService as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -21,7 +22,7 @@ use idevice::core_device::{
 };
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::lockdown::LockdownClient;
-use idevice::provider::{PairingFile, UsbmuxdProvider};
+use idevice::provider::UsbmuxdProvider;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr};
 use idevice::Idevice;
 
@@ -837,10 +838,10 @@ fn noop_waker() -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) }
 }
 
-/// Power/Lock (`0x0C, 0x0030`) hold duration clamp (`480..=520 ms`): calibrated 0.5 s iOS
-/// SpringBoard sleep hold (passes bounce threshold cleanly while staying well under 1.0 s Siri).
+/// Power/Lock (`0x0C, 0x0030`) hold duration clamp (`60..=140 ms`): crisp physical Side Button
+/// click that locks Face ID iPhones cleanly without entering the 500 ms+ Siri hold window.
 pub fn clamp_power_lock_hold_ms(hold_ms: u64) -> u64 {
-    hold_ms.clamp(480, 520)
+    hold_ms.clamp(60, 140)
 }
 
 #[cfg(windows)]
@@ -1123,7 +1124,7 @@ impl CdTunnelRouter {
                         }
                     }
                 };
-                let _ = stream.set_stream_nonblocking(true);
+                // tokio streams are already non-blocking
                 let waker = noop_waker();
                 let mut cx = Context::from_waker(&waker);
                 let mut rx_acc: Vec<u8> = Vec::with_capacity(131072);
@@ -2056,7 +2057,7 @@ impl tokio::io::AsyncRead for CdTcpRw {
             let _ = guard.check_retransmit_or_zwp(Instant::now(), false)?;
         }
         if !guard.rx_buf.is_empty() {
-            let n = guard.rx_buf.len().min(buf.unfilled_mut().len());
+            let n = guard.rx_buf.len().min(buf.remaining());
             buf.put_slice(&guard.rx_buf[..n]);
             guard.rx_buf.drain(..n);
             return Poll::Ready(Ok(()));
@@ -2081,7 +2082,7 @@ impl tokio::io::AsyncRead for CdTcpRw {
             if let Ok(mut wslot) = guard.read_waker.lock() {
                 *wslot = None;
             }
-            let n = guard.rx_buf.len().min(buf.unfilled_mut().len());
+            let n = guard.rx_buf.len().min(buf.remaining());
             buf.put_slice(&guard.rx_buf[..n]);
             guard.rx_buf.drain(..n);
             return Poll::Ready(Ok(()));
@@ -2201,6 +2202,12 @@ struct CdTunnelRsdProvider {
     router: Arc<CdTunnelRouter>,
 }
 
+impl std::fmt::Debug for CdTunnelRsdProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CdTunnelRsdProvider")
+    }
+}
+
 impl idevice::provider::RsdProvider for CdTunnelRsdProvider {
     async fn connect_to_service_port(
         &mut self,
@@ -2210,7 +2217,7 @@ impl idevice::provider::RsdProvider for CdTunnelRsdProvider {
             .router
             .connect_tcp(port)
             .await
-            .map_err(|e| idevice::IdeviceError::Io(std::io::Error::other(e)))?;
+            .map_err(|e| idevice::IdeviceError::Socket(std::io::Error::other(e)))?;
         Ok(Box::new(CdTcpRw::new(conn)))
     }
 }
@@ -2263,6 +2270,7 @@ fn rsd_handshake_from_peer_info(peer_info: &XpcVal) -> idevice::rsd::RsdHandshak
         services,
         protocol_version: 7,
         uuid,
+        properties: Default::default(),
     }
 }
 
@@ -2572,6 +2580,16 @@ pub fn build_consumer_report_3b(usage: u16) -> Vec<u8> {
     vec![0x02, (usage & 0xFF) as u8, (usage >> 8) as u8]
 }
 
+/// UniversalHID `mainKeyboard` 56-byte Report Descriptor matching `build_keyboard_report_39b`:
+/// Report ID `0x01`, 232 usage bits (`0x01..=0xE7` -> 29 bytes), 1 constant byte, and 8 bytes
+/// of monotonic timestamp + vendor padding (`1 + 29 + 1 + 8 = 39` bytes).
+pub const MAIN_KEYBOARD_REPORT_DESCRIPTOR_56B: [u8; 56] = [
+    0x85, 0x01, 0x05, 0x07, 0x19, 0x01, 0x29, 0xE7, 0x96, 0xE8, 0x00, 0x75, 0x01, 0x15, 0x01, 0x26,
+    0xE7, 0x00, 0x81, 0x02, 0xA1, 0x02, 0x06, 0x1A, 0xFF, 0x0A, 0xF1, 0xE0, 0x19, 0x00, 0x29, 0x00,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x01, 0xC0, 0x06, 0x00, 0xFF, 0x0A, 0x02, 0x01, 0x15, 0x00, 0x26,
+    0xFF, 0x00, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02,
+];
+
 pub const KEYBOARD_REPORT_DESCRIPTOR_67B: [u8; 67] = [
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
     0x95, 0x08, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x05, 0x07, 0x19, 0x00,
@@ -2590,6 +2608,14 @@ pub enum PhysicalHidCommand {
     TouchSequence {
         /// `(contact, x, y, delay_after_ms)`
         steps: Vec<(bool, u16, u16, u64)>,
+    },
+    MultiTouch {
+        /// Up to 5 contacts: `(identity 0..5, touching, x, y)`
+        contacts: Vec<(u8, bool, u16, u16)>,
+    },
+    MultiTouchSequence {
+        /// `(contacts, delay_after_ms)`
+        frames: Vec<(Vec<(u8, bool, u16, u16)>, u64)>,
     },
     Button {
         page: u16,
@@ -2836,16 +2862,38 @@ pub fn build_touchscreen_report_58b(contact: bool, x: u16, y: u16, mono_ns: u64)
     out
 }
 
+/// Builds a 58-byte `mainTouchscreen` HID report (report ID `0x09`) containing up to 5
+/// simultaneous contacts. Each contact is `(identity 0..5, touching, x, y)`.
+pub fn build_multitouch_report_58b(contacts: &[(u8, bool, u16, u16)], mono_ns: u64) -> Vec<u8> {
+    let count = contacts.len().min(5);
+    let mut out = vec![0u8; 58];
+    out[0] = 0x09; // TOUCHSCREEN_REPORT_ID
+    out[1] = count as u8;
+    out[2] = 0x05; // TOUCHSCREEN_CONTACT_COUNT_MAXIMUM
+    for (slot, &(identity, touching, x, y)) in contacts.iter().take(5).enumerate() {
+        let off = 3 + slot * 5;
+        let id = identity.min(4);
+        out[off] = (if touching { 0xC0 } else { 0x00 }) | id;
+        out[off + 1..off + 3].copy_from_slice(&x.to_le_bytes());
+        out[off + 3..off + 5].copy_from_slice(&y.to_le_bytes());
+    }
+    out[40..44].copy_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+    let ts_le = mono_ns.to_le_bytes();
+    out[44..50].copy_from_slice(&ts_le[..6]);
+    out
+}
+
 pub fn build_keyboard_report_39b(usages: &[u8], mono_ns: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(39);
     out.push(0x01); // KEYBOARD_REPORT_ID
-    let mut bitmap = [0u8; 30];
+    let mut bitmap = [0u8; 29];
     for &u in usages {
-        if (u as usize) < 240 {
+        if (0x01..=0xE7).contains(&u) {
             bitmap[(u as usize) / 8] |= 1u8 << ((u as usize) % 8);
         }
     }
     out.extend_from_slice(&bitmap);
+    out.push(0x00); // constant byte
     let ts_le = mono_ns.to_le_bytes();
     out.extend_from_slice(&ts_le[..6]);
     out.extend_from_slice(&[0x00, 0x00]);
@@ -2865,6 +2913,28 @@ fn build_indigo_button_xpc(usage_page: u16, usage_code: u16, is_down: bool) -> X
                 ("state".into(), XpcVal::Uint64(if is_down { 1 } else { 2 })),
                 ("usageCode".into(), XpcVal::Uint64(u64::from(usage_code))),
                 ("usagePage".into(), XpcVal::Uint64(u64::from(usage_page))),
+            ]),
+        ),
+    ])
+}
+
+/// CoreDevice native Indigo keyboard key state event (`IndigoKeyboardButtonEvent`),
+/// routed by `dtuhidd` directly to the device's built-in `mainKeyboard` surface.
+fn build_indigo_keyboard_xpc(usage_code: u8, is_down: bool) -> XpcVal {
+    XpcVal::Dict(vec![
+        (
+            "featureIdentifier".into(),
+            XpcVal::Str("com.apple.coredevice.feature.remote.hid.keyboard".into()),
+        ),
+        (
+            "messageType".into(),
+            XpcVal::Str("IndigoKeyboardButtonEvent".into()),
+        ),
+        (
+            "payload".into(),
+            XpcVal::Dict(vec![
+                ("state".into(), XpcVal::Uint64(if is_down { 1 } else { 2 })),
+                ("usageCode".into(), XpcVal::Uint64(u64::from(usage_code))),
             ]),
         ),
     ])
@@ -2890,6 +2960,7 @@ fn build_uhid_send_xpc(report: Vec<u8>, service_id: u64) -> XpcVal {
     ])
 }
 
+#[cfg(test)]
 fn keyboard_descriptor_with_end_collection() -> Vec<u8> {
     let mut desc = Vec::with_capacity(KEYBOARD_REPORT_DESCRIPTOR_67B.len() + 1);
     desc.extend_from_slice(&KEYBOARD_REPORT_DESCRIPTOR_67B);
@@ -2944,7 +3015,7 @@ fn build_uhid_create_keyboard_xpc() -> XpcVal {
             "ReportDescriptor".into(),
             XpcVal::Dict(vec![(
                 "data".into(),
-                XpcVal::Data(keyboard_descriptor_with_end_collection()),
+                XpcVal::Data(MAIN_KEYBOARD_REPORT_DESCRIPTOR_56B.to_vec()),
             )]),
         ),
         (
@@ -3206,6 +3277,19 @@ pub fn enqueue_physical_hid_command(cmd: PhysicalHidCommand) -> bool {
     }
 }
 
+/// Non-blocking enqueue for interactive UI-thread HID events (live typing and touch drags).
+/// Preserves FIFO order on the HID worker without stalling Win32 `WndProc`.
+pub fn enqueue_physical_hid_command_nowait(cmd: PhysicalHidCommand) -> bool {
+    let tx_opt = {
+        let guard = hid_tx_slot().lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    let Some(tx) = tx_opt else {
+        return false;
+    };
+    tx.send(PhysicalHidEnvelope { cmd, ack: None }).is_ok()
+}
+
 struct HidSlotGuard;
 impl Drop for HidSlotGuard {
     fn drop(&mut self) {
@@ -3214,6 +3298,1341 @@ impl Drop for HidSlotGuard {
             *g = None;
         }
     }
+}
+
+// ============================================================================
+// CoreDevice Native Pasteboard Service (`com.apple.coredevice.pasteboardservice`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum PasteboardIncoming {
+    Text(String),
+    Image { uti: String, bytes: Vec<u8> },
+}
+
+enum PasteboardCmd {
+    SetText(String),
+    SetItem {
+        utis: Vec<String>,
+        bytes: Vec<u8>,
+        filename: Option<String>,
+    },
+    PullNow,
+}
+
+struct PasteboardEnvelope {
+    cmd: PasteboardCmd,
+    ack: Option<mpsc::Sender<Result<(), String>>>,
+}
+
+static PHYSICAL_PASTEBOARD_TX: OnceLock<Mutex<Option<mpsc::Sender<PasteboardEnvelope>>>> =
+    OnceLock::new();
+static PHYSICAL_PASTEBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PENDING_IPHONE_CLIPBOARD: OnceLock<Mutex<VecDeque<PasteboardIncoming>>> = OnceLock::new();
+static LAST_PC_PUSHED_TEXT: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static LAST_PC_PUSHED_BYTES: OnceLock<Mutex<Option<(u64, Instant)>>> = OnceLock::new();
+static LAST_EMITTED_IPHONE_CC: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+static LAST_EMITTED_IPHONE_HASH: AtomicU64 = AtomicU64::new(0);
+
+fn pb_tx_slot() -> &'static Mutex<Option<mpsc::Sender<PasteboardEnvelope>>> {
+    PHYSICAL_PASTEBOARD_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn pb_incoming_queue() -> &'static Mutex<VecDeque<PasteboardIncoming>> {
+    PENDING_IPHONE_CLIPBOARD.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn pb_last_pc_text() -> &'static Mutex<Option<(String, Instant)>> {
+    LAST_PC_PUSHED_TEXT.get_or_init(|| Mutex::new(None))
+}
+
+fn pb_last_pc_bytes() -> &'static Mutex<Option<(u64, Instant)>> {
+    LAST_PC_PUSHED_BYTES.get_or_init(|| Mutex::new(None))
+}
+
+fn record_pc_pushed_text(text: &str) {
+    if let Ok(mut g) = pb_last_pc_text().lock() {
+        *g = Some((text.to_string(), Instant::now()));
+    }
+    if let Ok(mut g) = pb_last_pc_bytes().lock() {
+        *g = None;
+    }
+}
+
+fn record_pc_pushed_bytes(bytes: &[u8]) {
+    if let Ok(mut g) = pb_last_pc_bytes().lock() {
+        *g = Some((pb_fnv1a64(bytes), Instant::now()));
+    }
+    if let Ok(mut g) = pb_last_pc_text().lock() {
+        *g = None;
+    }
+}
+
+fn is_recent_pc_text_echo(txt: &str) -> bool {
+    pb_last_pc_text()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|(prev, at)| prev == txt && at.elapsed() < Duration::from_secs(8))
+}
+
+fn is_recent_pc_bytes_echo(hash: u64) -> bool {
+    pb_last_pc_bytes()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|(prev, at)| prev == hash && at.elapsed() < Duration::from_secs(8))
+}
+
+fn pb_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn is_physical_pasteboard_active() -> bool {
+    PHYSICAL_PASTEBOARD_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_iphone_pasteboard_text(text: &str) -> Result<(), String> {
+    let tx = pb_tx_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "pasteboard service inactive".to_string())?;
+    let (ack_tx, ack_rx) = mpsc::channel();
+    tx.send(PasteboardEnvelope {
+        cmd: PasteboardCmd::SetText(text.to_string()),
+        ack: Some(ack_tx),
+    })
+    .map_err(|_| "pasteboard worker closed".to_string())?;
+    ack_rx
+        .recv_timeout(Duration::from_secs(4))
+        .map_err(|_| "pasteboard set_text timeout".to_string())?
+}
+
+pub fn set_iphone_pasteboard_item(uti: &str, bytes: &[u8]) -> Result<(), String> {
+    set_iphone_pasteboard_named_item(&[uti], bytes, None)
+}
+
+pub fn set_iphone_pasteboard_named_item(
+    utis: &[&str],
+    bytes: &[u8],
+    filename: Option<&str>,
+) -> Result<(), String> {
+    if utis.is_empty() {
+        return Err("no UTI provided".into());
+    }
+    let tx = pb_tx_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "pasteboard service inactive".to_string())?;
+    let (ack_tx, ack_rx) = mpsc::channel();
+    tx.send(PasteboardEnvelope {
+        cmd: PasteboardCmd::SetItem {
+            utis: utis.iter().map(|s| (*s).to_string()).collect(),
+            bytes: bytes.to_vec(),
+            filename: filename.map(|s| s.to_string()),
+        },
+        ack: Some(ack_tx),
+    })
+    .map_err(|_| "pasteboard worker closed".to_string())?;
+    ack_rx
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| "pasteboard set_item timeout".to_string())?
+}
+
+pub fn request_iphone_pasteboard_pull() {
+    if let Some(tx) = pb_tx_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let _ = tx.send(PasteboardEnvelope {
+            cmd: PasteboardCmd::PullNow,
+            ack: None,
+        });
+    }
+}
+
+pub fn take_pending_iphone_clipboard_updates() -> Vec<PasteboardIncoming> {
+    let mut out = Vec::new();
+    if let Ok(mut q) = pb_incoming_queue().lock() {
+        while let Some(item) = q.pop_front() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+struct PasteboardSlotGuard;
+impl Drop for PasteboardSlotGuard {
+    fn drop(&mut self) {
+        PHYSICAL_PASTEBOARD_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = pb_tx_slot().lock() {
+            *g = None;
+        }
+    }
+}
+
+async fn open_pasteboard_raw_xpc(
+    router: &CdTunnelRouter,
+    port: u16,
+) -> Result<idevice::RemoteXpcClient<CdTcpRw>, String> {
+    let conn = tokio::time::timeout(Duration::from_secs(4), router.connect_tcp(port))
+        .await
+        .map_err(|_| "pasteboard connect timeout".to_string())??;
+    let stream = CdTcpRw::new(conn);
+    let mut rxpc = tokio::time::timeout(
+        Duration::from_secs(4),
+        idevice::RemoteXpcClient::new(stream),
+    )
+    .await
+    .map_err(|_| "pasteboard xpc init timeout".to_string())?
+    .map_err(|e| format!("pasteboard xpc init failed: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(4), rxpc.do_handshake())
+        .await
+        .map_err(|_| "pasteboard xpc handshake timeout".to_string())?
+        .map_err(|e| format!("pasteboard xpc handshake failed: {e}"))?;
+    Ok(rxpc)
+}
+
+async fn open_pasteboard_client(
+    router: &CdTunnelRouter,
+    port: u16,
+) -> Result<idevice::services::core_device::PasteboardServiceClient<CdTcpRw>, String> {
+    let rxpc = open_pasteboard_raw_xpc(router, port).await?;
+    Ok(idevice::services::core_device::PasteboardServiceClient::new(rxpc))
+}
+
+fn build_pasteboard_set_msg(
+    utis: &[String],
+    bytes: &[u8],
+    _filename: Option<&str>,
+    _include_item_metadata: bool,
+) -> idevice::xpc::XPCObject {
+    use idevice::xpc::{Dictionary, XPCObject};
+    let mut types_arr: Vec<XPCObject> = Vec::new();
+    let mut data_dict = Dictionary::new();
+    for u in utis {
+        types_arr.push(XPCObject::String(u.clone()));
+        let mut entry = Dictionary::new();
+        entry.insert("data".to_string(), XPCObject::Data(bytes.to_vec()));
+        data_dict.insert(u.clone(), XPCObject::Dictionary(entry));
+    }
+    let mut item_dict = Dictionary::new();
+    item_dict.insert("types".to_string(), XPCObject::Array(types_arr));
+    item_dict.insert("data".to_string(), XPCObject::Dictionary(data_dict));
+    let mut root = Dictionary::new();
+    root.insert("command".to_string(), XPCObject::String("SET".to_string()));
+    root.insert(
+        "pasteboardName".to_string(),
+        XPCObject::String(idevice::services::core_device::GENERAL_PASTEBOARD.to_string()),
+    );
+    root.insert(
+        "items".to_string(),
+        XPCObject::Array(vec![XPCObject::Dictionary(item_dict)]),
+    );
+    root.insert("sourceMetadata".to_string(), XPCObject::Null);
+    XPCObject::Dictionary(root)
+}
+
+async fn send_pasteboard_named_item_xpc(
+    router: &CdTunnelRouter,
+    port: u16,
+    utis: &[String],
+    bytes: &[u8],
+    filename: Option<&str>,
+) -> Result<&'static str, String> {
+    let mut rxpc = open_pasteboard_raw_xpc(router, port).await?;
+    let try_modes: &[(bool, &'static str)] = if filename.is_some() {
+        &[(true, "meta"), (false, "promised")]
+    } else {
+        &[(false, "multi")]
+    };
+    let mut last_err = String::new();
+    for &(with_meta, mode_label) in try_modes {
+        let msg = build_pasteboard_set_msg(utis, bytes, filename, with_meta);
+        match tokio::time::timeout(Duration::from_secs(14), async {
+            rxpc.send_object(msg, true).await?;
+            rxpc.recv().await
+        })
+        .await
+        {
+            Ok(Ok(reply)) => {
+                let has_err = reply
+                    .as_dictionary()
+                    .and_then(|d| d.get("error").or_else(|| d.get("errorMessage")))
+                    .is_some();
+                if !has_err {
+                    return Ok(mode_label);
+                }
+                last_err = format!("pasteboard SET {mode_label} returned error");
+                // Reopen fresh XPC stream for cleaner retry
+                if let Ok(fresh) = open_pasteboard_raw_xpc(router, port).await {
+                    rxpc = fresh;
+                }
+            }
+            Ok(Err(e)) => {
+                last_err = format!("pasteboard SET {mode_label} xpc err: {e}");
+                if let Ok(fresh) = open_pasteboard_raw_xpc(router, port).await {
+                    rxpc = fresh;
+                }
+            }
+            Err(_) => {
+                last_err = format!("pasteboard SET {mode_label} timeout");
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn decode_utf16_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let (be, slice) = if bytes.starts_with(&[0xFE, 0xFF]) {
+        (true, &bytes[2..])
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        (false, &bytes[2..])
+    } else {
+        (false, bytes)
+    };
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| {
+            if be {
+                u16::from_be_bytes([c[0], c[1]])
+            } else {
+                u16::from_le_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let s = String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn decode_text_for_uti(uti: &str, bytes: &[u8]) -> Option<String> {
+    match uti {
+        "public.utf8-plain-text" | "public.plain-text" | "public.text" | "public.url" => {
+            let s = String::from_utf8(bytes.to_vec())
+                .ok()
+                .map(|v| v.trim_end_matches('\0').to_string())?;
+            if s.is_empty() { None } else { Some(s) }
+        }
+        "public.utf16-external-plain-text" | "public.utf16-plain-text" => {
+            decode_utf16_bytes(bytes)
+        }
+        _ => None,
+    }
+}
+
+fn extract_text_from_snapshot(
+    snap: &idevice::services::core_device::PasteboardSnapshot,
+) -> Option<String> {
+    if let Some(txt) = snap.text() {
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    const EXTRA_TEXT_UTIS: [&str; 3] = [
+        "public.url",
+        "public.utf16-external-plain-text",
+        "public.utf16-plain-text",
+    ];
+    for item in &snap.items {
+        for uti in EXTRA_TEXT_UTIS {
+            if let Some(entry) = item.data.iter().find(|e| e.uti == uti) {
+                if let idevice::services::core_device::PasteboardPayload::Inline(bytes) =
+                    &entry.payload
+                {
+                    if let Some(txt) = decode_text_for_uti(uti, bytes) {
+                        return Some(txt);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn enqueue_incoming_text(txt: String, cc: Option<i64>, source: &str) -> bool {
+    if txt.is_empty() || is_recent_pc_text_echo(&txt) {
+        return false;
+    }
+    let h = pb_fnv1a64(txt.as_bytes());
+    if let Some(c) = cc {
+        if LAST_EMITTED_IPHONE_CC.load(Ordering::Relaxed) == c
+            && LAST_EMITTED_IPHONE_HASH.load(Ordering::Relaxed) == h
+        {
+            return true;
+        }
+        LAST_EMITTED_IPHONE_CC.store(c, Ordering::SeqCst);
+    } else if LAST_EMITTED_IPHONE_HASH.load(Ordering::Relaxed) == h {
+        return true;
+    }
+    LAST_EMITTED_IPHONE_HASH.store(h, Ordering::SeqCst);
+    let byte_len = txt.len();
+    if let Ok(mut q) = pb_incoming_queue().lock() {
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back(PasteboardIncoming::Text(txt));
+    }
+    crate::diag_log::record(
+        "pasteboard",
+        &format!("{source} kind=text len={byte_len} cc={}", cc.unwrap_or(-1)),
+    );
+    true
+}
+
+fn enqueue_incoming_image(uti: &str, bytes: Vec<u8>, cc: Option<i64>, source: &str) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let h = pb_fnv1a64(&bytes);
+    if is_recent_pc_bytes_echo(h) {
+        return false;
+    }
+    if let Some(c) = cc {
+        if LAST_EMITTED_IPHONE_CC.load(Ordering::Relaxed) == c
+            && LAST_EMITTED_IPHONE_HASH.load(Ordering::Relaxed) == h
+        {
+            return true;
+        }
+        LAST_EMITTED_IPHONE_CC.store(c, Ordering::SeqCst);
+    } else if LAST_EMITTED_IPHONE_HASH.load(Ordering::Relaxed) == h {
+        return true;
+    }
+    LAST_EMITTED_IPHONE_HASH.store(h, Ordering::SeqCst);
+    let byte_len = bytes.len();
+    if let Ok(mut q) = pb_incoming_queue().lock() {
+        if q.len() >= 4 {
+            q.pop_front();
+        }
+        q.push_back(PasteboardIncoming::Image {
+            uti: uti.to_string(),
+            bytes,
+        });
+    }
+    crate::diag_log::record(
+        "pasteboard",
+        &format!(
+            "{source} kind=image uti={uti} len={byte_len} cc={}",
+            cc.unwrap_or(-1)
+        ),
+    );
+    true
+}
+
+fn emit_incoming_pasteboard_snapshot(
+    snap: &idevice::services::core_device::PasteboardSnapshot,
+    source: &str,
+) -> bool {
+    if let Some(txt) = extract_text_from_snapshot(snap) {
+        return enqueue_incoming_text(txt, snap.change_count, source);
+    }
+    if let Some((uti, bytes)) = snap.image() {
+        return enqueue_incoming_image(uti, bytes, snap.change_count, source);
+    }
+    false
+}
+
+async fn resolve_and_emit_pasteboard_snapshot(
+    client: &mut idevice::services::core_device::PasteboardServiceClient<CdTcpRw>,
+    snap: &idevice::services::core_device::PasteboardSnapshot,
+    source: &str,
+) {
+    use idevice::services::core_device::GENERAL_PASTEBOARD;
+    if emit_incoming_pasteboard_snapshot(snap, source) {
+        return;
+    }
+    let promised = snap.promised_items();
+    if promised.is_empty() {
+        if !snap.items.is_empty() {
+            let utis: Vec<&str> = snap
+                .items
+                .iter()
+                .flat_map(|it| it.types.iter().map(String::as_str))
+                .take(6)
+                .collect();
+            crate::diag_log::record(
+                "pasteboard",
+                &format!(
+                    "{source} unhandled cc={} utis={}",
+                    snap.change_count.unwrap_or(-1),
+                    utis.join(",")
+                ),
+            );
+        }
+        return;
+    }
+    const RESOLVE_TEXT_ORDER: [&str; 6] = [
+        "public.utf8-plain-text",
+        "public.plain-text",
+        "public.text",
+        "public.url",
+        "public.utf16-external-plain-text",
+        "public.utf16-plain-text",
+    ];
+    for uti in RESOLVE_TEXT_ORDER {
+        if let Some(p) = promised.iter().find(|p| p.uti == uti) {
+            if let Ok(Some(bytes)) = client.resolve(GENERAL_PASTEBOARD, p.item_index, &p.uti).await {
+                if let Some(txt) = decode_text_for_uti(uti, &bytes) {
+                    let _ = enqueue_incoming_text(txt, snap.change_count, source);
+                    return;
+                }
+            }
+        }
+    }
+    const RESOLVE_IMG_ORDER: [&str; 2] = ["public.png", "public.jpeg"];
+    for uti in RESOLVE_IMG_ORDER {
+        if let Some(p) = promised.iter().find(|p| p.uti == uti) {
+            if p.size.unwrap_or(0) <= 16 * 1024 * 1024 {
+                if let Ok(Some(bytes)) = client.resolve(GENERAL_PASTEBOARD, p.item_index, &p.uti).await {
+                    let _ = enqueue_incoming_image(uti, bytes, snap.change_count, source);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_physical_pasteboard_worker(
+    router: Arc<CdTunnelRouter>,
+    pasteboard_port: u16,
+    session_gen: u64,
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<PasteboardEnvelope>,
+) {
+    LAST_EMITTED_IPHONE_CC.store(-1, Ordering::SeqCst);
+    LAST_EMITTED_IPHONE_HASH.store(0, Ordering::SeqCst);
+
+    // 1. Command + reliable changeCount poll worker (PC -> iPhone SET + iPhone -> PC PULL/RESOLVE)
+    let router_cmd = router.clone();
+    let stop_cmd = stop.clone();
+    let _ = std::thread::Builder::new()
+        .name("iphone-pasteboard-cmd".into())
+        .spawn(move || {
+            runtime().block_on(async move {
+                use idevice::services::core_device::{DataInclusionPolicy, GENERAL_PASTEBOARD};
+                let mut client_opt = open_pasteboard_client(&router_cmd, pasteboard_port).await.ok();
+                let mut last_seen_change_count: Option<i64> = None;
+                let mut last_poll_at = Instant::now();
+                let mut last_full_fallback_at = Instant::now();
+                let mut last_err_log_at = Instant::now() - Duration::from_secs(30);
+                if let Some(ref mut c) = client_opt {
+                    crate::diag_log::record("pasteboard", "cmd_connected=true");
+                    match c
+                        .get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::AllPromised)
+                        .await
+                    {
+                        Ok(init_snap) => {
+                            last_seen_change_count = init_snap.change_count;
+                            if let Some(cc) = init_snap.change_count {
+                                LAST_EMITTED_IPHONE_CC.store(cc, Ordering::SeqCst);
+                            }
+                            crate::diag_log::record(
+                                "pasteboard",
+                                &format!("init_cc={:?} items={}", init_snap.change_count, init_snap.items.len()),
+                            );
+                        }
+                        Err(e) => {
+                            crate::diag_log::record("pasteboard", &format!("init_err={e}"));
+                        }
+                    }
+                }
+                while !stop_cmd.load(Ordering::Relaxed)
+                    && crate::mirror::current_live_session_gen() == session_gen
+                {
+                    let env_opt = match rx.recv_timeout(Duration::from_millis(120)) {
+                        Ok(e) => Some(e),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    if let Some(env) = env_opt {
+                        let res: Result<(), String> = async {
+                            if client_opt.is_none() {
+                                client_opt =
+                                    Some(open_pasteboard_client(&router_cmd, pasteboard_port).await?);
+                            }
+                            match &env.cmd {
+                                PasteboardCmd::SetText(text) => {
+                                    record_pc_pushed_text(text);
+                                    let r = if let Some(ref mut c) = client_opt {
+                                        c.set_text(text, GENERAL_PASTEBOARD).await
+                                    } else {
+                                        Err(idevice::IdeviceError::InternalError("no client".into()))
+                                    };
+                                    if r.is_err() {
+                                        client_opt = Some(
+                                            open_pasteboard_client(&router_cmd, pasteboard_port)
+                                                .await?,
+                                        );
+                                        client_opt
+                                            .as_mut()
+                                            .unwrap()
+                                            .set_text(text, GENERAL_PASTEBOARD)
+                                            .await
+                                            .map_err(|e| format!("set_text failed: {e}"))?;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                    if let Some(ref mut c) = client_opt {
+                                        if let Ok(s) = c
+                                            .get_with_policy(
+                                                GENERAL_PASTEBOARD,
+                                                DataInclusionPolicy::AllPromised,
+                                            )
+                                            .await
+                                        {
+                                            if s.change_count.is_some() {
+                                                last_seen_change_count = s.change_count;
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                PasteboardCmd::SetItem {
+                                    utis,
+                                    bytes,
+                                    filename,
+                                } => {
+                                    record_pc_pushed_bytes(bytes);
+                                    let primary_uti = utis
+                                        .first()
+                                        .map(String::as_str)
+                                        .unwrap_or("public.data");
+                                    let used_named = if filename.is_some() || utis.len() > 1 {
+                                        match send_pasteboard_named_item_xpc(
+                                            &router_cmd,
+                                            pasteboard_port,
+                                            utis,
+                                            bytes,
+                                            filename.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(mode) => {
+                                                crate::diag_log::record(
+                                                    "pasteboard",
+                                                    &format!(
+                                                        "set_named mode={mode} utis={} has_name={}",
+                                                        utis.join(","),
+                                                        filename.is_some()
+                                                    ),
+                                                );
+                                                true
+                                            }
+                                            Err(e) => {
+                                                crate::diag_log::record(
+                                                    "pasteboard",
+                                                    &format!("set_named_fallback err={e}"),
+                                                );
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !used_named {
+                                        let r = if let Some(ref mut c) = client_opt {
+                                            c.set_image(bytes, primary_uti, GENERAL_PASTEBOARD)
+                                                .await
+                                        } else {
+                                            Err(idevice::IdeviceError::InternalError(
+                                                "no client".into(),
+                                            ))
+                                        };
+                                        if r.is_err() {
+                                            client_opt = Some(
+                                                open_pasteboard_client(
+                                                    &router_cmd,
+                                                    pasteboard_port,
+                                                )
+                                                .await?,
+                                            );
+                                            client_opt
+                                                .as_mut()
+                                                .unwrap()
+                                                .set_image(bytes, primary_uti, GENERAL_PASTEBOARD)
+                                                .await
+                                                .map_err(|e| format!("set_item failed: {e}"))?;
+                                        }
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                    if let Some(ref mut c) = client_opt {
+                                        if let Ok(s) = c
+                                            .get_with_policy(
+                                                GENERAL_PASTEBOARD,
+                                                DataInclusionPolicy::AllPromised,
+                                            )
+                                            .await
+                                        {
+                                            if s.change_count.is_some() {
+                                                last_seen_change_count = s.change_count;
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                PasteboardCmd::PullNow => {
+                                    if let Some(ref mut c) = client_opt {
+                                        match c.get(GENERAL_PASTEBOARD).await {
+                                            Ok(snap) => {
+                                                if snap.change_count.is_some() {
+                                                    last_seen_change_count = snap.change_count;
+                                                }
+                                                resolve_and_emit_pasteboard_snapshot(c, &snap, "pull_now").await;
+                                            }
+                                            Err(e) => {
+                                                crate::diag_log::record("pasteboard", &format!("pull_now_err={e}"));
+                                                client_opt = None;
+                                            }
+                                        }
+                                    }
+                                    last_poll_at = Instant::now();
+                                    Ok(())
+                                }
+                            }
+                        }
+                        .await;
+                        if let Some(ack) = env.ack {
+                            let _ = ack.send(res);
+                        }
+                        continue;
+                    }
+
+                    // Periodic lightweight changeCount poll (every 650 ms): works even when iOS
+                    // throttles AUTONOTIFY pushes, syncing mouse "Copy" taps and Cmd+C reliably.
+                    if last_poll_at.elapsed() >= Duration::from_millis(650) {
+                        last_poll_at = Instant::now();
+                        if client_opt.is_none() {
+                            client_opt =
+                                open_pasteboard_client(&router_cmd, pasteboard_port).await.ok();
+                        }
+                        if let Some(ref mut c) = client_opt {
+                            match c
+                                .get_with_policy(
+                                    GENERAL_PASTEBOARD,
+                                    DataInclusionPolicy::AllPromised,
+                                )
+                                .await
+                            {
+                                Ok(meta_snap) => {
+                                    let changed = match (meta_snap.change_count, last_seen_change_count) {
+                                        (Some(cur), Some(prev)) => cur != prev,
+                                        (Some(_), None) => {
+                                            last_seen_change_count = meta_snap.change_count;
+                                            false
+                                        }
+                                        (None, _) => {
+                                            last_full_fallback_at.elapsed() >= Duration::from_millis(1300)
+                                        }
+                                    };
+                                    if changed {
+                                        if meta_snap.change_count.is_some() {
+                                            last_seen_change_count = meta_snap.change_count;
+                                        } else {
+                                            last_full_fallback_at = Instant::now();
+                                        }
+                                        match c.get(GENERAL_PASTEBOARD).await {
+                                            Ok(full_snap) => {
+                                                resolve_and_emit_pasteboard_snapshot(c, &full_snap, "pull_poll").await;
+                                            }
+                                            Err(e) => {
+                                                if last_err_log_at.elapsed() >= Duration::from_secs(5) {
+                                                    last_err_log_at = Instant::now();
+                                                    crate::diag_log::record("pasteboard", &format!("poll_full_err={e}"));
+                                                }
+                                                client_opt = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    if last_err_log_at.elapsed() >= Duration::from_secs(5) {
+                                        last_err_log_at = Instant::now();
+                                        crate::diag_log::record("pasteboard", &format!("poll_err={e}"));
+                                    }
+                                    client_opt = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+    // 2. Inbound auto-notify push worker (never cancels recv_push mid-frame!)
+    let _ = std::thread::Builder::new()
+        .name("iphone-pasteboard-push".into())
+        .spawn(move || {
+            runtime().block_on(async move {
+                use idevice::services::core_device::{DataInclusionPolicy, GENERAL_PASTEBOARD};
+                let mut last_push_err_at = Instant::now() - Duration::from_secs(30);
+                while !stop.load(Ordering::Relaxed)
+                    && crate::mirror::current_live_session_gen() == session_gen
+                {
+                    let mut client = match open_pasteboard_client(&router, pasteboard_port).await {
+                        Ok(c) => c,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                    };
+                    if client
+                        .set_change_notifications(
+                            true,
+                            GENERAL_PASTEBOARD,
+                            Some(DataInclusionPolicy::AllResolved),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    crate::diag_log::record("pasteboard", "autonotify=enabled");
+                    loop {
+                        if stop.load(Ordering::Relaxed)
+                            || crate::mirror::current_live_session_gen() != session_gen
+                        {
+                            return;
+                        }
+                        match client.recv_push().await {
+                            Ok(snap) => {
+                                let handled = emit_incoming_pasteboard_snapshot(&snap, "push");
+                                if !handled && !snap.items.is_empty() {
+                                    // Promised or non-inline item in push -> pull & resolve on cmd channel
+                                    request_iphone_pasteboard_pull();
+                                }
+                            }
+                            Err(e) => {
+                                if last_push_err_at.elapsed() >= Duration::from_secs(5) {
+                                    last_push_err_at = Instant::now();
+                                    crate::diag_log::record("pasteboard", &format!("push_err={e}"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+            });
+        });
+}
+
+// ============================================================================
+// CoreDevice Native File Transfer (`installation_proxy` + `house_arrest` / `afc`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct UploadedFileDestination {
+    pub app_name: String,
+    pub filename: String,
+    pub location_label: String,
+    pub in_files_app: bool,
+}
+
+struct FileXferRequest {
+    filename: String,
+    bytes: Vec<u8>,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    ack: mpsc::Sender<Result<UploadedFileDestination, String>>,
+}
+
+static PHYSICAL_FILE_XFER_TX: OnceLock<Mutex<Option<mpsc::Sender<FileXferRequest>>>> =
+    OnceLock::new();
+static PHYSICAL_FILE_XFER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn file_xfer_tx_slot() -> &'static Mutex<Option<mpsc::Sender<FileXferRequest>>> {
+    PHYSICAL_FILE_XFER_TX.get_or_init(|| Mutex::new(None))
+}
+
+struct FileXferSlotGuard;
+impl Drop for FileXferSlotGuard {
+    fn drop(&mut self) {
+        PHYSICAL_FILE_XFER_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = file_xfer_tx_slot().lock() {
+            *g = None;
+        }
+    }
+}
+
+pub fn is_physical_file_xfer_active() -> bool {
+    PHYSICAL_FILE_XFER_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn upload_file_to_iphone(
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Result<UploadedFileDestination, String> {
+    upload_file_to_iphone_with_progress(filename, bytes, None)
+}
+
+pub fn upload_file_to_iphone_with_progress(
+    filename: &str,
+    bytes: Vec<u8>,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+) -> Result<UploadedFileDestination, String> {
+    let tx = file_xfer_tx_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "iPhone file transfer service inactive".to_string())?;
+    let total_len = bytes.len();
+    let (ack_tx, ack_rx) = mpsc::channel();
+    tx.send(FileXferRequest {
+        filename: filename.to_string(),
+        bytes,
+        on_progress,
+        ack: ack_tx,
+    })
+    .map_err(|_| "file transfer worker closed".to_string())?;
+    // Scale timeout generously for large files (up to 200 MB over USB or Wi-Fi).
+    let timeout_secs = (60u64 + (total_len as u64 / (1024 * 1024)) * 2).min(300);
+    ack_rx
+        .recv_timeout(Duration::from_secs(timeout_secs))
+        .map_err(|_| "file transfer timeout".to_string())?
+}
+
+fn sanitize_ios_filename(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "file.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn open_rsd_idevice(
+    router: &CdTunnelRouter,
+    port: u16,
+    label: &str,
+) -> Result<idevice::Idevice, String> {
+    let conn = tokio::time::timeout(Duration::from_secs(6), router.connect_tcp(port))
+        .await
+        .map_err(|_| format!("{label} TCP connect timeout"))??;
+    let stream: Box<dyn idevice::ReadWrite> = Box::new(CdTcpRw::new(conn));
+    let mut dev = idevice::Idevice::new(stream, "");
+    tokio::time::timeout(Duration::from_secs(6), dev.rsd_checkin())
+        .await
+        .map_err(|_| format!("{label} rsd_checkin timeout"))?
+        .map_err(|e| format!("{label} rsd_checkin failed: {e}"))?;
+    Ok(dev)
+}
+
+fn file_sharing_app_rank(bundle_id: &str, display_name: &str) -> usize {
+    let bid_l = bundle_id.to_ascii_lowercase();
+    let name_l = display_name.to_ascii_lowercase();
+    if name_l == "blip" || bid_l.contains("blip") {
+        return 0;
+    }
+    const PREFERRED: [&str; 26] = [
+        "com.google.chrome.ios",
+        "com.brave.ios.browser",
+        "com.microsoft.msedge",
+        "org.mozilla.ios.Firefox",
+        "com.readdle.ReaddleDocsIPad",
+        "com.apple.Pages",
+        "com.apple.Keynote",
+        "com.apple.Numbers",
+        "com.openai.chat",
+        "md.obsidian",
+        "notion.id",
+        "com.goodnotesapp.x",
+        "com.gingerlabs.Notability",
+        "com.adobe.Adobe-Reader",
+        "com.microsoft.Office.Word",
+        "com.microsoft.Office.Excel",
+        "com.microsoft.Office.Powerpoint",
+        "com.kingsoft.www.office.wpsoffice",
+        "com.google.Drive",
+        "com.getdropbox.Dropbox",
+        "com.microsoft.skydrive",
+        "org.videolan.vlc-ios",
+        "ph.telegra.Telegraph",
+        "com.apple.mobilegarageband",
+        "com.apple.iMovie",
+        "com.lemon.lvoverseas",
+    ];
+    if let Some(pos) = PREFERRED.iter().position(|p| p.eq_ignore_ascii_case(bundle_id)) {
+        return pos + 1;
+    }
+    // Strongly deprioritize shopping, retail, delivery, banking, wallet, VPN, and numeric-prefixed apps
+    const DEPRIORITIZE: [&str; 28] = [
+        "alfagift",
+        "alfa",
+        "indomaret",
+        "shopee",
+        "tokopedia",
+        "lazada",
+        "blibli",
+        "bukalapak",
+        "grab",
+        "gojek",
+        "traveloka",
+        "tiket",
+        "bca",
+        "mandiri",
+        "livin",
+        "brimo",
+        "dana",
+        "ovo",
+        "gopay",
+        "linkaja",
+        "seabank",
+        "jago",
+        "cloudflare",
+        "vpn",
+        "shop",
+        "mart",
+        "bank",
+        "gift",
+    ];
+    if display_name.chars().next().is_some_and(|c| c.is_ascii_digit())
+        || DEPRIORITIZE
+            .iter()
+            .any(|k| bid_l.contains(k) || name_l.contains(k))
+    {
+        return PREFERRED.len() + 20;
+    }
+    // Prefer document, browser, cloud, file, media, and transfer apps over arbitrary user apps
+    const CLEAN_KEYWORDS: [&str; 24] = [
+        "blip",
+        "localsend",
+        "download",
+        "file",
+        "doc",
+        "pdf",
+        "office",
+        "browser",
+        "drive",
+        "cloud",
+        "note",
+        "book",
+        "reader",
+        "media",
+        "video",
+        "audio",
+        "zip",
+        "archive",
+        "code",
+        "git",
+        "terminal",
+        "transfer",
+        "share",
+        "send",
+    ];
+    if CLEAN_KEYWORDS
+        .iter()
+        .any(|k| bid_l.contains(k) || name_l.contains(k))
+    {
+        return PREFERRED.len() + 1;
+    }
+    PREFERRED.len() + 5
+}
+
+async fn discover_file_sharing_target(
+    router: &CdTunnelRouter,
+    inst_port: u16,
+    ha_port: u16,
+) -> Result<(String, String), String> {
+    if inst_port == 0 || ha_port == 0 {
+        return Err("installation_proxy or house_arrest port unavailable".into());
+    }
+    // Probe Apple Files / Safari first in case iOS exposes them (stock iOS usually restricts system apps)
+    for (sys_bid, sys_name) in [
+        ("com.apple.DocumentsApp", "Downloads"),
+        ("com.apple.mobilesafari", "Downloads"),
+    ] {
+        if let Ok(ha_dev) = open_rsd_idevice(router, ha_port, "house_arrest").await {
+            let ha = idevice::house_arrest::HouseArrestClient::new(ha_dev);
+            if let Ok(Ok(_afc)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                ha.vend_documents(sys_bid),
+            )
+            .await
+            {
+                crate::diag_log::record("file_xfer", &format!("target_app={sys_name} sys=true"));
+                return Ok((sys_bid.to_string(), sys_name.to_string()));
+            }
+        }
+    }
+
+    let dev = open_rsd_idevice(router, inst_port, "installation_proxy").await?;
+    let mut inst = idevice::installation_proxy::InstallationProxyClient::new(dev);
+    let apps = tokio::time::timeout(Duration::from_secs(12), inst.get_apps(Some("User"), None))
+        .await
+        .map_err(|_| "installation_proxy get_apps timeout".to_string())?
+        .map_err(|e| format!("installation_proxy get_apps failed: {e}"))?;
+
+    let mut candidates: Vec<(usize, String, String)> = Vec::new();
+    for (bundle_id, val) in apps {
+        let Some(dict) = val.as_dictionary() else {
+            continue;
+        };
+        let sharing = dict
+            .get("UIFileSharingEnabled")
+            .and_then(|v| v.as_boolean())
+            .unwrap_or(false);
+        if !sharing {
+            continue;
+        }
+        let display_name = dict
+            .get("CFBundleDisplayName")
+            .and_then(|v| v.as_string())
+            .or_else(|| dict.get("CFBundleName").and_then(|v| v.as_string()))
+            .unwrap_or(&bundle_id)
+            .to_string();
+        candidates.push((
+            file_sharing_app_rank(&bundle_id, &display_name),
+            display_name,
+            bundle_id,
+        ));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total_candidates = candidates.len();
+    let top_preview: Vec<String> = candidates
+        .iter()
+        .take(5)
+        .map(|(_, name, _)| name.clone())
+        .collect();
+
+    for (_rank, display_name, bundle_id) in candidates.into_iter().take(8) {
+        if let Ok(ha_dev) = open_rsd_idevice(router, ha_port, "house_arrest").await {
+            let ha = idevice::house_arrest::HouseArrestClient::new(ha_dev);
+            if let Ok(Ok(_afc)) = tokio::time::timeout(
+                Duration::from_secs(6),
+                ha.vend_documents(&bundle_id),
+            )
+            .await
+            {
+                crate::diag_log::record(
+                    "file_xfer",
+                    &format!(
+                        "target_app={display_name} candidates={total_candidates} top=[{}]",
+                        top_preview.join(",")
+                    ),
+                );
+                return Ok((bundle_id, display_name));
+            }
+        }
+    }
+    Err(format!(
+        "no writable Files-sharing app found on iPhone (candidates={total_candidates})"
+    ))
+}
+
+async fn write_afc_chunked_with_progress(
+    fd: &mut idevice::services::afc::file::FileDescriptor<'_>,
+    bytes: &[u8],
+    on_progress: Option<&Arc<dyn Fn(usize, usize) + Send + Sync>>,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    const CHUNK_SIZE: usize = 256 * 1024;
+    let total = bytes.len();
+    if let Some(cb) = on_progress {
+        cb(0, total);
+    }
+    let mut written = 0usize;
+    for chunk in bytes.chunks(CHUNK_SIZE) {
+        tokio::time::timeout(Duration::from_secs(20), fd.write_all(chunk))
+            .await
+            .map_err(|_| "afc write timeout".to_string())?
+            .map_err(|e| format!("afc write failed: {e}"))?;
+        written += chunk.len();
+        if let Some(cb) = on_progress {
+            cb(written, total);
+        }
+    }
+    Ok(())
+}
+
+async fn upload_via_house_arrest(
+    router: &CdTunnelRouter,
+    ha_port: u16,
+    bundle_id: &str,
+    app_name: &str,
+    safe_name: &str,
+    bytes: &[u8],
+    on_progress: Option<&Arc<dyn Fn(usize, usize) + Send + Sync>>,
+) -> Result<UploadedFileDestination, String> {
+    use idevice::services::afc::opcode::AfcFopenMode;
+    let dev = open_rsd_idevice(router, ha_port, "house_arrest").await?;
+    let ha = idevice::house_arrest::HouseArrestClient::new(dev);
+    let mut afc = tokio::time::timeout(Duration::from_secs(8), ha.vend_documents(bundle_id))
+        .await
+        .map_err(|_| "house_arrest vend_documents timeout".to_string())?
+        .map_err(|e| format!("house_arrest vend_documents failed: {e}"))?;
+    let remote_path = format!("/Documents/{safe_name}");
+    let mut fd = tokio::time::timeout(
+        Duration::from_secs(8),
+        afc.open(&remote_path, AfcFopenMode::WrOnly),
+    )
+    .await
+    .map_err(|_| "afc open timeout".to_string())?
+    .map_err(|e| format!("afc open failed: {e}"))?;
+    write_afc_chunked_with_progress(&mut fd, bytes, on_progress).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), fd.close()).await;
+    Ok(UploadedFileDestination {
+        app_name: app_name.to_string(),
+        filename: safe_name.to_string(),
+        location_label: format!("Files -> On My iPhone -> {app_name}"),
+        in_files_app: true,
+    })
+}
+
+async fn upload_via_media_afc(
+    router: &CdTunnelRouter,
+    afc_port: u16,
+    safe_name: &str,
+    bytes: &[u8],
+    on_progress: Option<&Arc<dyn Fn(usize, usize) + Send + Sync>>,
+) -> Result<UploadedFileDestination, String> {
+    use idevice::services::afc::{AfcClient, opcode::AfcFopenMode};
+    let dev = open_rsd_idevice(router, afc_port, "afc").await?;
+    let mut afc = AfcClient::new(dev);
+    let _ = afc.mk_dir("/Downloads").await;
+    let remote_path = format!("/Downloads/{safe_name}");
+    let mut fd = tokio::time::timeout(
+        Duration::from_secs(8),
+        afc.open(&remote_path, AfcFopenMode::WrOnly),
+    )
+    .await
+    .map_err(|_| "afc open timeout".to_string())?
+    .map_err(|e| format!("afc open failed: {e}"))?;
+    write_afc_chunked_with_progress(&mut fd, bytes, on_progress).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), fd.close()).await;
+    Ok(UploadedFileDestination {
+        app_name: "Downloads".to_string(),
+        filename: safe_name.to_string(),
+        location_label: "iPhone Media /Downloads".to_string(),
+        in_files_app: false,
+    })
+}
+
+fn spawn_physical_file_xfer_worker(
+    router: Arc<CdTunnelRouter>,
+    inst_port: u16,
+    ha_port: u16,
+    afc_port: u16,
+    session_gen: u64,
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<FileXferRequest>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("iphone-file-xfer".into())
+        .spawn(move || {
+            runtime().block_on(async move {
+                let mut cached_target: Option<(String, String)> = None;
+                while !stop.load(Ordering::Relaxed)
+                    && crate::mirror::current_live_session_gen() == session_gen
+                {
+                    let req = match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(r) => r,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let safe_name = sanitize_ios_filename(&req.filename);
+                    let ext = std::path::Path::new(&safe_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let byte_len = req.bytes.len();
+                    let res: Result<UploadedFileDestination, String> = async {
+                        if ha_port > 0 && inst_port > 0 {
+                            if cached_target.is_none() {
+                                match discover_file_sharing_target(&router, inst_port, ha_port).await {
+                                    Ok(t) => cached_target = Some(t),
+                                    Err(e) => {
+                                        crate::diag_log::record(
+                                            "file_xfer",
+                                            &format!("discover_err={e}"),
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some((ref bundle_id, ref app_name)) = cached_target {
+                                match upload_via_house_arrest(
+                                    &router,
+                                    ha_port,
+                                    bundle_id,
+                                    app_name,
+                                    &safe_name,
+                                    &req.bytes,
+                                    req.on_progress.as_ref(),
+                                )
+                                .await
+                                {
+                                    Ok(dest) => return Ok(dest),
+                                    Err(e) => {
+                                        crate::diag_log::record(
+                                            "file_xfer",
+                                            &format!("ha_upload_err={e}"),
+                                        );
+                                        cached_target = None;
+                                    }
+                                }
+                            }
+                        }
+                        if afc_port > 0 {
+                            return upload_via_media_afc(
+                                &router,
+                                afc_port,
+                                &safe_name,
+                                &req.bytes,
+                                req.on_progress.as_ref(),
+                            )
+                            .await;
+                        }
+                        Err("no file transfer target available on iPhone".into())
+                    }
+                    .await;
+                    match &res {
+                        Ok(dest) => {
+                            crate::diag_log::record(
+                                "file_xfer",
+                                &format!(
+                                    "uploaded ext={ext} bytes={byte_len} in_files={} app={}",
+                                    dest.in_files_app, dest.app_name
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            crate::diag_log::record(
+                                "file_xfer",
+                                &format!("upload_err ext={ext} err={e}"),
+                            );
+                        }
+                    }
+                    let _ = req.ack.send(res);
+                }
+            });
+        });
 }
 
 async fn ensure_keyboard_surface_async(
@@ -3248,6 +4667,7 @@ async fn ensure_keyboard_surface_async(
         .dict_get("serviceID")
         .and_then(XpcVal::as_u64)
         .unwrap_or(UHID_KEYBOARD_DEFAULT_SERVICE_ID);
+    crate::diag_log::record("uhid_kbd", &format!("created service_id={assigned}"));
     std::thread::sleep(Duration::from_millis(KEYBOARD_ATTACH_SETTLE_MS));
     *kb_id_opt = Some(assigned);
     Ok(assigned)
@@ -3413,6 +4833,8 @@ fn spawn_physical_hid_worker(
                 };
                 let mut kb_service_id: Option<u64> = None;
                 let mut consumer_service_id: Option<u64> = None;
+                let mut indigo_keys_down: Vec<u8> = Vec::new();
+                let mut logged_indigo_kbd = false;
                 let mut pending_next: Option<PhysicalHidEnvelope> = None;
                 let mut last_real_hid_at = Instant::now();
 
@@ -3523,11 +4945,32 @@ fn spawn_physical_hid_worker(
                     );
 
                     // Touch Move Coalescing: drain back-to-back intermediate Touch(contact=true) moves
-                    // while preserving releases, gestures, buttons, and keyboard ordering.
+                    // (or all-touching MultiTouch moves) while preserving releases, gestures, buttons, and keyboard ordering.
                     if matches!(env.cmd, PhysicalHidCommand::Touch { contact: true, .. }) {
                         while let Ok(peek_env) = rx.try_recv() {
                             if matches!(peek_env.cmd, PhysicalHidCommand::Touch { contact: true, .. })
                             {
+                                PHYSICAL_HID_PACKETS_SENT.fetch_add(1, Ordering::SeqCst);
+                                if let Some(old_ack) = env.ack.take() {
+                                    let _ = old_ack.send(Ok(1));
+                                }
+                                env = peek_env;
+                            } else {
+                                pending_next = Some(peek_env);
+                                break;
+                            }
+                        }
+                    } else if matches!(
+                        &env.cmd,
+                        PhysicalHidCommand::MultiTouch { contacts }
+                            if !contacts.is_empty() && contacts.iter().all(|c| c.1)
+                    ) {
+                        while let Ok(peek_env) = rx.try_recv() {
+                            if matches!(
+                                &peek_env.cmd,
+                                PhysicalHidCommand::MultiTouch { contacts }
+                                    if !contacts.is_empty() && contacts.iter().all(|c| c.1)
+                            ) {
                                 PHYSICAL_HID_PACKETS_SENT.fetch_add(1, Ordering::SeqCst);
                                 if let Some(old_ack) = env.ack.take() {
                                     let _ = old_ack.send(Ok(1));
@@ -3544,8 +4987,13 @@ fn spawn_physical_hid_worker(
                         PhysicalHidCommand::Touch { contact, .. } => {
                             TOUCH_CONTACT_DOWN.store(*contact, Ordering::SeqCst);
                         }
-                        PhysicalHidCommand::TouchSequence { .. } => {
+                        PhysicalHidCommand::TouchSequence { .. }
+                        | PhysicalHidCommand::MultiTouchSequence { .. } => {
                             TOUCH_CONTACT_DOWN.store(false, Ordering::SeqCst);
+                        }
+                        PhysicalHidCommand::MultiTouch { contacts } => {
+                            let any_down = contacts.iter().any(|c| c.1);
+                            TOUCH_CONTACT_DOWN.store(any_down, Ordering::SeqCst);
                         }
                         _ => {}
                     }
@@ -3583,6 +5031,58 @@ fn spawn_physical_hid_worker(
                                         y,
                                         monotonic_ns_48(),
                                     );
+                                    let req =
+                                        build_uhid_send_xpc(report, UHID_TOUCHSCREEN_SERVICE_ID);
+                                    send_xpc_oneway_auto_heal(
+                                        &router,
+                                        uhid_port,
+                                        &mut uhid_xpc,
+                                        &req,
+                                        Some(&mut kb_service_id),
+                                        "universalhidservice",
+                                    )
+                                    .await?;
+                                    sent_this_cmd += 1;
+                                    if delay_ms > 0 {
+                                        std::thread::sleep(Duration::from_millis(delay_ms));
+                                        if let Some(ref mut ind) = indigo_xpc {
+                                            if ind.drain_incoming_h2_nonblocking().is_err() {
+                                                indigo_xpc = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(sent_this_cmd)
+                            }
+                            PhysicalHidCommand::MultiTouch { contacts } => {
+                                if contacts.is_empty() {
+                                    return Ok(0);
+                                }
+                                ensure_auth_settle();
+                                let report =
+                                    build_multitouch_report_58b(&contacts, monotonic_ns_48());
+                                let req =
+                                    build_uhid_send_xpc(report, UHID_TOUCHSCREEN_SERVICE_ID);
+                                send_xpc_oneway_auto_heal(
+                                    &router,
+                                    uhid_port,
+                                    &mut uhid_xpc,
+                                    &req,
+                                    Some(&mut kb_service_id),
+                                    "universalhidservice",
+                                )
+                                .await?;
+                                sent_this_cmd += 1;
+                                Ok(sent_this_cmd)
+                            }
+                            PhysicalHidCommand::MultiTouchSequence { frames } => {
+                                ensure_auth_settle();
+                                for (contacts, delay_ms) in frames {
+                                    if contacts.is_empty() {
+                                        continue;
+                                    }
+                                    let report =
+                                        build_multitouch_report_58b(&contacts, monotonic_ns_48());
                                     let req =
                                         build_uhid_send_xpc(report, UHID_TOUCHSCREEN_SERVICE_ID);
                                     send_xpc_oneway_auto_heal(
@@ -3794,6 +5294,10 @@ fn spawn_physical_hid_worker(
                                 if indigo_pair_ok {
                                     if page == 0x0C && usage == 0x0030 {
                                         crate::hid::record_lock_wire_outcome(wire_channel, true, None);
+                                        crate::diag_log::record(
+                                            "hid_lock",
+                                            &format!("ch={wire_channel} hold={effective_hold}ms ok=true"),
+                                        );
                                     }
                                     Ok(sent_this_cmd)
                                 } else if page == 0x0C && uhid_port > 0 {
@@ -3843,46 +5347,31 @@ fn spawn_physical_hid_worker(
                                 }
                             }
                             PhysicalHidCommand::HomeCombo => {
-                                // 1) dtuhidd-FIRST: Force Touch Release + 6-step bottom Home-Bar Swipe-Up (65500 -> 26000)
-                                // Never blocked by stale Indigo session after long keyboard/paste bursts!
-                                ensure_auth_settle();
-                                let swipe_steps: [(bool, u16, u16, u64); 9] = [
-                                    (false, 32768, 32768, 8),
-                                    (true, 32768, 65500, 10),
-                                    (true, 32768, 59000, 10),
-                                    (true, 32768, 52500, 10),
-                                    (true, 32768, 46000, 10),
-                                    (true, 32768, 39500, 10),
-                                    (true, 32768, 32500, 10),
-                                    (true, 32768, 26000, 10),
-                                    (false, 32768, 26000, 0),
-                                ];
-                                for (contact, x, y, delay_ms) in swipe_steps {
-                                    let report = build_touchscreen_report_58b(
-                                        contact,
-                                        x,
-                                        y,
+                                // 1) Release any lingering touch contact first so no drag stays active.
+                                if TOUCH_CONTACT_DOWN.swap(false, Ordering::SeqCst) && uhid_port > 0 {
+                                    let rel = build_touchscreen_report_58b(
+                                        false,
+                                        32768,
+                                        32768,
                                         monotonic_ns_48(),
                                     );
-                                    let req = build_uhid_send_xpc(
-                                        report,
+                                    let rel_req = build_uhid_send_xpc(
+                                        rel,
                                         UHID_TOUCHSCREEN_SERVICE_ID,
                                     );
-                                    send_xpc_oneway_auto_heal(
+                                    let _ = send_xpc_oneway_auto_heal(
                                         &router,
                                         uhid_port,
                                         &mut uhid_xpc,
-                                        &req,
+                                        &rel_req,
                                         Some(&mut kb_service_id),
                                         "universalhidservice",
                                     )
-                                    .await?;
-                                    sent_this_cmd += 1;
-                                    if delay_ms > 0 {
-                                        std::thread::sleep(Duration::from_millis(delay_ms));
-                                    }
+                                    .await;
                                 }
-                                // 2) Best-effort non-blocking Indigo Consumer Home (0x0C, 0x0040) capped at 150 ms
+                                // 2) Native Consumer Home (0x0C, 0x0040) FIRST via Indigo (capped at 150 ms)
+                                // so going Home NEVER scrolls the active app before dismissing it.
+                                let mut native_home_sent = false;
                                 if indigo_port > 0 {
                                     let down = build_indigo_button_xpc(0x0C, 0x0040, true);
                                     let ind_ok = tokio::time::timeout(
@@ -3902,7 +5391,7 @@ fn spawn_physical_hid_worker(
                                     .is_some();
                                     if ind_ok {
                                         sent_this_cmd += 1;
-                                        std::thread::sleep(Duration::from_millis(30));
+                                        std::thread::sleep(Duration::from_millis(25));
                                         let up = build_indigo_button_xpc(0x0C, 0x0040, false);
                                         if tokio::time::timeout(
                                             Duration::from_millis(150),
@@ -3921,6 +5410,81 @@ fn spawn_physical_hid_worker(
                                         .is_some()
                                         {
                                             sent_this_cmd += 1;
+                                            native_home_sent = true;
+                                        }
+                                    }
+                                }
+                                // 3) Fallback to UHID Consumer Home (0x0C, 0x0040) if Indigo was unavailable.
+                                if !native_home_sent && uhid_port > 0 {
+                                    if send_consumer_uhid_event(
+                                        &router,
+                                        uhid_port,
+                                        &mut uhid_xpc,
+                                        &mut consumer_service_id,
+                                        &mut kb_service_id,
+                                        auth_ready_at,
+                                        0x0040,
+                                        true,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        sent_this_cmd += 1;
+                                        std::thread::sleep(Duration::from_millis(25));
+                                        if send_consumer_uhid_event(
+                                            &router,
+                                            uhid_port,
+                                            &mut uhid_xpc,
+                                            &mut consumer_service_id,
+                                            &mut kb_service_id,
+                                            auth_ready_at,
+                                            0x0040,
+                                            false,
+                                        )
+                                        .await
+                                        .is_ok()
+                                        {
+                                            sent_this_cmd += 1;
+                                            native_home_sent = true;
+                                        }
+                                    }
+                                }
+                                // 4) Last-resort fallback: true bottom-edge swipe (y=65535 -> 26000) only if Consumer Home failed.
+                                if !native_home_sent {
+                                    ensure_auth_settle();
+                                    let swipe_steps: [(bool, u16, u16, u64); 8] = [
+                                        (true, 32768, 65535, 10),
+                                        (true, 32768, 59000, 10),
+                                        (true, 32768, 52500, 10),
+                                        (true, 32768, 46000, 10),
+                                        (true, 32768, 39500, 10),
+                                        (true, 32768, 32500, 10),
+                                        (true, 32768, 26000, 10),
+                                        (false, 32768, 26000, 0),
+                                    ];
+                                    for (contact, x, y, delay_ms) in swipe_steps {
+                                        let report = build_touchscreen_report_58b(
+                                            contact,
+                                            x,
+                                            y,
+                                            monotonic_ns_48(),
+                                        );
+                                        let req = build_uhid_send_xpc(
+                                            report,
+                                            UHID_TOUCHSCREEN_SERVICE_ID,
+                                        );
+                                        send_xpc_oneway_auto_heal(
+                                            &router,
+                                            uhid_port,
+                                            &mut uhid_xpc,
+                                            &req,
+                                            Some(&mut kb_service_id),
+                                            "universalhidservice",
+                                        )
+                                        .await?;
+                                        sent_this_cmd += 1;
+                                        if delay_ms > 0 {
+                                            std::thread::sleep(Duration::from_millis(delay_ms));
                                         }
                                     }
                                 }
@@ -3977,29 +5541,72 @@ fn spawn_physical_hid_worker(
                                 Ok(sent_this_cmd)
                             }
                             PhysicalHidCommand::KeyboardUsages { usages } => {
-                                let svc_id = ensure_keyboard_surface_async(
-                                    &router,
-                                    uhid_port,
-                                    &mut uhid_xpc,
-                                    &mut kb_service_id,
-                                    auth_ready_at,
-                                )
-                                .await?;
-                                let report =
-                                    build_keyboard_report_39b(&usages, monotonic_ns_48());
-                                let req = build_uhid_send_xpc(report, svc_id);
-                                if send_xpc_oneway_auto_heal(
-                                    &router,
-                                    uhid_port,
-                                    &mut uhid_xpc,
-                                    &req,
-                                    Some(&mut kb_service_id),
-                                    "universalhidservice",
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    let new_svc = ensure_keyboard_surface_async(
+                                ensure_auth_settle();
+                                let mut sent_via_indigo = false;
+                                if indigo_port > 0 {
+                                    if let Some(ref mut ind) = indigo_xpc {
+                                        if ind.drain_incoming_h2_nonblocking().is_err() {
+                                            indigo_xpc = None;
+                                        }
+                                    }
+                                    let mut ok = true;
+                                    for &u in &usages {
+                                        if !indigo_keys_down.contains(&u) {
+                                            let req = build_indigo_keyboard_xpc(u, true);
+                                            if send_xpc_oneway_auto_heal(
+                                                &router,
+                                                indigo_port,
+                                                &mut indigo_xpc,
+                                                &req,
+                                                None,
+                                                "indigo HID keyboard",
+                                            )
+                                            .await
+                                            .is_ok()
+                                            {
+                                                sent_this_cmd += 1;
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        for &u in &indigo_keys_down {
+                                            if !usages.contains(&u) {
+                                                let req = build_indigo_keyboard_xpc(u, false);
+                                                if send_xpc_oneway_auto_heal(
+                                                    &router,
+                                                    indigo_port,
+                                                    &mut indigo_xpc,
+                                                    &req,
+                                                    None,
+                                                    "indigo HID keyboard",
+                                                )
+                                                .await
+                                                .is_ok()
+                                                {
+                                                    sent_this_cmd += 1;
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        indigo_keys_down = usages.clone();
+                                        sent_via_indigo = true;
+                                        if !logged_indigo_kbd {
+                                            logged_indigo_kbd = true;
+                                            crate::diag_log::record("indigo_kbd", "active=true");
+                                        }
+                                    } else {
+                                        indigo_keys_down.clear();
+                                    }
+                                }
+                                if !sent_via_indigo {
+                                    let svc_id = ensure_keyboard_surface_async(
                                         &router,
                                         uhid_port,
                                         &mut uhid_xpc,
@@ -4007,33 +5614,8 @@ fn spawn_physical_hid_worker(
                                         auth_ready_at,
                                     )
                                     .await?;
-                                    let report2 =
+                                    let report =
                                         build_keyboard_report_39b(&usages, monotonic_ns_48());
-                                    let req2 = build_uhid_send_xpc(report2, new_svc);
-                                    uhid_xpc
-                                        .as_mut()
-                                        .ok_or_else(|| "universalhidservice unavailable".to_string())?
-                                        .send_oneway(&req2)?;
-                                }
-                                sent_this_cmd += 1;
-                                Ok(sent_this_cmd)
-                            }
-                            PhysicalHidCommand::KeyboardSequence { steps } => {
-                                let mut svc_id = ensure_keyboard_surface_async(
-                                    &router,
-                                    uhid_port,
-                                    &mut uhid_xpc,
-                                    &mut kb_service_id,
-                                    auth_ready_at,
-                                )
-                                .await?;
-                                let mut last_was_empty = false;
-                                for (step_idx, (usages, delay_ms)) in steps.into_iter().enumerate() {
-                                    last_was_empty = usages.is_empty();
-                                    let report = build_keyboard_report_39b(
-                                        &usages,
-                                        monotonic_ns_48(),
-                                    );
                                     let req = build_uhid_send_xpc(report, svc_id);
                                     if send_xpc_oneway_auto_heal(
                                         &router,
@@ -4046,7 +5628,7 @@ fn spawn_physical_hid_worker(
                                     .await
                                     .is_err()
                                     {
-                                        svc_id = ensure_keyboard_surface_async(
+                                        let new_svc = ensure_keyboard_surface_async(
                                             &router,
                                             uhid_port,
                                             &mut uhid_xpc,
@@ -4054,49 +5636,197 @@ fn spawn_physical_hid_worker(
                                             auth_ready_at,
                                         )
                                         .await?;
-                                        let report2 = build_keyboard_report_39b(
-                                            &usages,
-                                            monotonic_ns_48(),
-                                        );
-                                        let req2 = build_uhid_send_xpc(report2, svc_id);
+                                        let report2 =
+                                            build_keyboard_report_39b(&usages, monotonic_ns_48());
+                                        let req2 = build_uhid_send_xpc(report2, new_svc);
                                         uhid_xpc
                                             .as_mut()
                                             .ok_or_else(|| "universalhidservice unavailable".to_string())?
                                             .send_oneway(&req2)?;
                                     }
                                     sent_this_cmd += 1;
-                                    // Keep Indigo + UHID TCP/H2 ACK windows fresh during long paste bursts
-                                    if step_idx % 8 == 7 {
-                                        if let Some(ref mut ind) = indigo_xpc {
-                                            if ind.drain_incoming_h2_nonblocking().is_err() {
-                                                indigo_xpc = None;
-                                            }
-                                        }
-                                        if let Some(ref mut uh) = uhid_xpc {
-                                            if uh.drain_incoming_h2_nonblocking().is_err() {
-                                                uhid_xpc = None;
-                                                kb_service_id = None;
-                                            }
+                                }
+                                Ok(sent_this_cmd)
+                            }
+                            PhysicalHidCommand::KeyboardSequence { steps } => {
+                                ensure_auth_settle();
+                                let mut sent_via_indigo = false;
+                                if indigo_port > 0 {
+                                    if let Some(ref mut ind) = indigo_xpc {
+                                        if ind.drain_incoming_h2_nonblocking().is_err() {
+                                            indigo_xpc = None;
                                         }
                                     }
-                                    if delay_ms > 0 {
-                                        std::thread::sleep(Duration::from_millis(delay_ms));
+                                    let mut ok = true;
+                                    for (step_idx, (usages, delay_ms)) in steps.iter().enumerate() {
+                                        for &u in usages {
+                                            if !indigo_keys_down.contains(&u) {
+                                                let req = build_indigo_keyboard_xpc(u, true);
+                                                if send_xpc_oneway_auto_heal(
+                                                    &router,
+                                                    indigo_port,
+                                                    &mut indigo_xpc,
+                                                    &req,
+                                                    None,
+                                                    "indigo HID keyboard",
+                                                )
+                                                .await
+                                                .is_ok()
+                                                {
+                                                    sent_this_cmd += 1;
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !ok {
+                                            break;
+                                        }
+                                        for &u in &indigo_keys_down {
+                                            if !usages.contains(&u) {
+                                                let req = build_indigo_keyboard_xpc(u, false);
+                                                if send_xpc_oneway_auto_heal(
+                                                    &router,
+                                                    indigo_port,
+                                                    &mut indigo_xpc,
+                                                    &req,
+                                                    None,
+                                                    "indigo HID keyboard",
+                                                )
+                                                .await
+                                                .is_ok()
+                                                {
+                                                    sent_this_cmd += 1;
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !ok {
+                                            break;
+                                        }
+                                        indigo_keys_down = usages.clone();
+                                        if let Some(ref mut ind) = indigo_xpc {
+                                            ind.flush().await;
+                                        }
+                                        router.flush_tx().await;
+                                        if step_idx % 8 == 7 {
+                                            if let Some(ref mut ind) = indigo_xpc {
+                                                if ind.drain_incoming_h2_nonblocking().is_err() {
+                                                    indigo_xpc = None;
+                                                }
+                                            }
+                                        }
+                                        if *delay_ms > 0 {
+                                            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                                        }
+                                    }
+                                    if ok {
+                                        // Release any lingering keys at end of sequence so iOS never holds a stuck modifier
+                                        for u in indigo_keys_down.drain(..) {
+                                            let req = build_indigo_keyboard_xpc(u, false);
+                                            let _ = send_xpc_oneway_auto_heal(
+                                                &router,
+                                                indigo_port,
+                                                &mut indigo_xpc,
+                                                &req,
+                                                None,
+                                                "indigo HID keyboard",
+                                            )
+                                            .await;
+                                            sent_this_cmd += 1;
+                                        }
+                                        sent_via_indigo = true;
+                                        if !logged_indigo_kbd {
+                                            logged_indigo_kbd = true;
+                                            crate::diag_log::record("indigo_kbd", "active=true");
+                                        }
+                                    } else {
+                                        indigo_keys_down.clear();
                                     }
                                 }
-                                // Always guarantee an all-keys-released trailing report so iOS never holds a stuck modifier
-                                if !last_was_empty {
-                                    let release_rep = build_keyboard_report_39b(&[], monotonic_ns_48());
-                                    let release_req = build_uhid_send_xpc(release_rep, svc_id);
-                                    let _ = send_xpc_oneway_auto_heal(
+                                if !sent_via_indigo {
+                                    let mut svc_id = ensure_keyboard_surface_async(
                                         &router,
                                         uhid_port,
                                         &mut uhid_xpc,
-                                        &release_req,
-                                        Some(&mut kb_service_id),
-                                        "universalhidservice",
+                                        &mut kb_service_id,
+                                        auth_ready_at,
                                     )
-                                    .await;
-                                    sent_this_cmd += 1;
+                                    .await?;
+                                    let mut last_was_empty = false;
+                                    for (step_idx, (usages, delay_ms)) in steps.into_iter().enumerate() {
+                                        last_was_empty = usages.is_empty();
+                                        let report = build_keyboard_report_39b(
+                                            &usages,
+                                            monotonic_ns_48(),
+                                        );
+                                        let req = build_uhid_send_xpc(report, svc_id);
+                                        if send_xpc_oneway_auto_heal(
+                                            &router,
+                                            uhid_port,
+                                            &mut uhid_xpc,
+                                            &req,
+                                            Some(&mut kb_service_id),
+                                            "universalhidservice",
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            svc_id = ensure_keyboard_surface_async(
+                                                &router,
+                                                uhid_port,
+                                                &mut uhid_xpc,
+                                                &mut kb_service_id,
+                                                auth_ready_at,
+                                            )
+                                            .await?;
+                                            let report2 = build_keyboard_report_39b(
+                                                &usages,
+                                                monotonic_ns_48(),
+                                            );
+                                            let req2 = build_uhid_send_xpc(report2, svc_id);
+                                            uhid_xpc
+                                                .as_mut()
+                                                .ok_or_else(|| "universalhidservice unavailable".to_string())?
+                                                .send_oneway(&req2)?;
+                                        }
+                                        sent_this_cmd += 1;
+                                        // Keep Indigo + UHID TCP/H2 ACK windows fresh during long paste bursts
+                                        if step_idx % 8 == 7 {
+                                            if let Some(ref mut ind) = indigo_xpc {
+                                                if ind.drain_incoming_h2_nonblocking().is_err() {
+                                                    indigo_xpc = None;
+                                                }
+                                            }
+                                            if let Some(ref mut uh) = uhid_xpc {
+                                                if uh.drain_incoming_h2_nonblocking().is_err() {
+                                                    uhid_xpc = None;
+                                                    kb_service_id = None;
+                                                }
+                                            }
+                                        }
+                                        if delay_ms > 0 {
+                                            std::thread::sleep(Duration::from_millis(delay_ms));
+                                        }
+                                    }
+                                    // Always guarantee an all-keys-released trailing report so iOS never holds a stuck modifier
+                                    if !last_was_empty {
+                                        let release_rep = build_keyboard_report_39b(&[], monotonic_ns_48());
+                                        let release_req = build_uhid_send_xpc(release_rep, svc_id);
+                                        let _ = send_xpc_oneway_auto_heal(
+                                            &router,
+                                            uhid_port,
+                                            &mut uhid_xpc,
+                                            &release_req,
+                                            Some(&mut kb_service_id),
+                                            "universalhidservice",
+                                        )
+                                        .await;
+                                        sent_this_cmd += 1;
+                                    }
                                 }
                                 Ok(sent_this_cmd)
                             }
@@ -4292,12 +6022,7 @@ async fn run_physical_usb_display_async_ex(
         .server_address
         .parse()
         .map_err(|_| format!("invalid server IPv6: {}", info.server_address))?;
-    let mut adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("CDTunnel adapter failed: {e}"))?;
-    let raw_tunnel = adapter
-        .take_tunnel_stream()
-        .ok_or_else(|| "CDTunnel stream missing".to_string())?;
+    let raw_tunnel = proxy.into_tunnel().into_inner();
 
     run_physical_tunnel_display_async(
         raw_tunnel,
@@ -4333,7 +6058,7 @@ async fn run_physical_wifi_lockdown_proxy(
     crate::wifi::configure_low_latency_tokio_tcp(&stream);
 
     let mut lockdown = LockdownClient::new(Idevice::new(Box::new(stream), "iphone-link"));
-    let pairing_opt = PairingFile::load_from_lockdown_dir(udid);
+    let pairing_opt = idevice::provider::load_from_lockdown_dir(udid);
     if let Some(ref pf) = pairing_opt {
         lockdown
             .start_session(pf)
@@ -4388,12 +6113,7 @@ async fn run_physical_wifi_lockdown_proxy(
         .server_address
         .parse()
         .map_err(|_| format!("invalid server IPv6: {}", info.server_address))?;
-    let mut adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("CDTunnel adapter Wi-Fi failed: {e}"))?;
-    let raw_tunnel = adapter
-        .take_tunnel_stream()
-        .ok_or_else(|| "CDTunnel stream Wi-Fi missing".to_string())?;
+    let raw_tunnel = proxy.into_tunnel().into_inner();
     Ok((raw_tunnel, src_ip, dst_ip, info.server_rsd_port, raw_sock))
 }
 
@@ -4613,7 +6333,17 @@ async fn run_physical_tunnel_display_async(
             }
         }
     }
-    let extract_ports = |info: &XpcVal| -> (u16, u16, u16) {
+    #[derive(Clone, Copy)]
+    struct RsdServicePorts {
+        disp: u16,
+        indigo: u16,
+        uhid: u16,
+        pasteboard: u16,
+        inst_proxy: u16,
+        house_arrest: u16,
+        afc: u16,
+    }
+    let extract_ports = |info: &XpcVal| -> RsdServicePorts {
         let svc_port = |svc: &str| -> u16 {
             info.dict_get("Services")
                 .and_then(|s| s.dict_get(svc))
@@ -4621,13 +6351,21 @@ async fn run_physical_tunnel_display_async(
                 .and_then(XpcVal::as_u64)
                 .unwrap_or(0) as u16
         };
-        (
-            svc_port("com.apple.coredevice.displayservice"),
-            svc_port("com.apple.coredevice.hid.indigo"),
-            svc_port("com.apple.coredevice.hid.universalhidservice"),
-        )
+        RsdServicePorts {
+            disp: svc_port("com.apple.coredevice.displayservice"),
+            indigo: svc_port("com.apple.coredevice.hid.indigo"),
+            uhid: svc_port("com.apple.coredevice.hid.universalhidservice"),
+            pasteboard: svc_port("com.apple.coredevice.pasteboardservice"),
+            inst_proxy: svc_port("com.apple.mobile.installation_proxy.shim.remote"),
+            house_arrest: svc_port("com.apple.mobile.house_arrest.shim.remote"),
+            afc: svc_port("com.apple.afc.shim.remote"),
+        }
     };
-    let (mut disp_port, mut indigo_port, mut uhid_port) = extract_ports(&peer_info);
+    let mut ports = extract_ports(&peer_info);
+    let mut disp_port = ports.disp;
+    let mut indigo_port = ports.indigo;
+    let mut uhid_port = ports.uhid;
+    let mut pasteboard_port = ports.pasteboard;
 
     // Tahap 251 Pilar 4: Auto-mount real DDI (Cryptex1 iOS 27+ / Personalized iOS 17–26) +
     // RSD reconnect (up to 3x @ 400 ms) whenever fresh-reboot iPhone omits DisplayService.
@@ -4688,11 +6426,13 @@ async fn run_physical_tunnel_display_async(
                     .rpc_with_timeout(&rsd_handshake, false, Duration::from_secs(5))
                     .await
                 {
-                    let (d_p, i_p, u_p) = extract_ports(&next_info);
-                    if d_p != 0 {
-                        disp_port = d_p;
-                        indigo_port = i_p;
-                        uhid_port = u_p;
+                    let next_ports = extract_ports(&next_info);
+                    if next_ports.disp != 0 {
+                        ports = next_ports;
+                        disp_port = next_ports.disp;
+                        indigo_port = next_ports.indigo;
+                        uhid_port = next_ports.uhid;
+                        pasteboard_port = next_ports.pasteboard;
                         peer_info = next_info;
                         refreshed_xpc = Some(next_xpc);
                         break;
@@ -4843,6 +6583,46 @@ async fn run_physical_tunnel_display_async(
             hid_rx,
         );
     }
+    let _pb_guard = PasteboardSlotGuard;
+    crate::diag_log::record("pasteboard", &format!("port={pasteboard_port}"));
+    if pasteboard_port > 0 {
+        let (pb_tx, pb_rx) = mpsc::channel::<PasteboardEnvelope>();
+        if let Ok(mut g) = pb_tx_slot().lock() {
+            *g = Some(pb_tx);
+        }
+        PHYSICAL_PASTEBOARD_ACTIVE.store(true, Ordering::SeqCst);
+        spawn_physical_pasteboard_worker(
+            router.clone(),
+            pasteboard_port,
+            session_gen,
+            stop.clone(),
+            pb_rx,
+        );
+    }
+    let _fx_guard = FileXferSlotGuard;
+    crate::diag_log::record(
+        "file_xfer",
+        &format!(
+            "inst={} ha={} afc={}",
+            ports.inst_proxy, ports.house_arrest, ports.afc
+        ),
+    );
+    if ports.house_arrest > 0 || ports.afc > 0 {
+        let (fx_tx, fx_rx) = mpsc::channel::<FileXferRequest>();
+        if let Ok(mut g) = file_xfer_tx_slot().lock() {
+            *g = Some(fx_tx);
+        }
+        PHYSICAL_FILE_XFER_ACTIVE.store(true, Ordering::SeqCst);
+        spawn_physical_file_xfer_worker(
+            router.clone(),
+            ports.inst_proxy,
+            ports.house_arrest,
+            ports.afc,
+            session_gen,
+            stop.clone(),
+            fx_rx,
+        );
+    }
 
     if !gate_only {
         crate::mirror::update_stage_status(
@@ -4984,7 +6764,7 @@ async fn run_physical_tunnel_display_async(
                         if forward_gap > 1 && forward_gap < 500 {
                             crate::mirror::record_hevc_rtp_seq_gap();
                             if (fu_in_progress || au_in_progress || forward_gap >= 3)
-                                && last_gap_pli_at.elapsed() >= Duration::from_millis(1500)
+                                && last_gap_pli_at.elapsed() >= Duration::from_millis(800)
                             {
                                 fu_in_progress = false;
                                 last_gap_pli_at = Instant::now();
@@ -5056,9 +6836,48 @@ async fn run_physical_tunnel_display_async(
                             }
                         }
 
-                        let has_key = split_annexb_nalus(&complete_au).into_iter().any(|n| {
+                        let nalus = split_annexb_nalus(&complete_au);
+                        let has_key = nalus.iter().any(|n| {
                             !n.is_empty() && matches!((n[0] >> 1) & 0x3F, 16..=21)
                         });
+                        // Ensure every HEVC keyframe carries inline VPS/SPS/PPS so a freshly flushed
+                        // hardware MFT decodes recovery keyframes immediately on the first try.
+                        let complete_au = if has_key {
+                            let has_vps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 32);
+                            let has_sps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 33);
+                            let has_pps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 34);
+                            if !(has_vps && has_sps && has_pps) {
+                                if let (Some(vps), Some(sps), Some(pps)) = (
+                                    depack.vps.as_deref(),
+                                    depack.sps.as_deref(),
+                                    depack.pps.as_deref(),
+                                ) {
+                                    let mut prefixed = Vec::with_capacity(
+                                        12 + vps.len() + sps.len() + pps.len() + complete_au.len(),
+                                    );
+                                    if !has_vps {
+                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                                        prefixed.extend_from_slice(vps);
+                                    }
+                                    if !has_sps {
+                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                                        prefixed.extend_from_slice(sps);
+                                    }
+                                    if !has_pps {
+                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                                        prefixed.extend_from_slice(pps);
+                                    }
+                                    prefixed.extend_from_slice(&complete_au);
+                                    prefixed
+                                } else {
+                                    complete_au
+                                }
+                            } else {
+                                complete_au
+                            }
+                        } else {
+                            complete_au
+                        };
                         if codec_ready && (sent_first_key || has_key) {
                             if !sent_first_key {
                                 set_last_disconnect_reason(None);
@@ -5176,7 +6995,7 @@ async fn run_physical_tunnel_display_async(
         // genuine loss/rotation/wake request, or post-HID silent refresh (never unsolicited periodic PLI!).
         // In Hybrid `gate_only` mode (iOS 17.4–26.x), DisplayService carries 0 video frames so skip PLI.
         let urgent_cooldown = if sent_first_key {
-            Duration::from_millis(1000)
+            Duration::from_millis(450)
         } else {
             Duration::from_millis(200)
         };
@@ -5594,7 +7413,7 @@ mod tests {
                 if q.is_empty() {
                     return Poll::Pending;
                 }
-                let max_take = buf.unfilled_mut().len().min(q.len());
+                let max_take = buf.remaining().min(q.len());
                 let mut tmp = Vec::with_capacity(max_take);
                 for _ in 0..max_take {
                     if let Some(b) = q.pop_front() {
@@ -5959,7 +7778,7 @@ mod tests {
                 if q.is_empty() {
                     return Poll::Pending;
                 }
-                let max_take = buf.unfilled_mut().len().min(q.len());
+                let max_take = buf.remaining().min(q.len());
                 let mut tmp = Vec::with_capacity(max_take);
                 for _ in 0..max_take {
                     if let Some(b) = q.pop_front() {
@@ -6310,7 +8129,7 @@ mod tests {
                 if q.is_empty() {
                     return Poll::Pending;
                 }
-                let take = 7usize.min(q.len()).min(buf.unfilled_mut().len());
+                let take = 7usize.min(q.len()).min(buf.remaining());
                 let mut tmp = Vec::with_capacity(take);
                 for _ in 0..take {
                     if let Some(b) = q.pop_front() {
@@ -7083,7 +8902,7 @@ mod tests {
                 if q.is_empty() {
                     return Poll::Pending;
                 }
-                let max_take = buf.unfilled_mut().len().min(q.len());
+                let max_take = buf.remaining().min(q.len());
                 let mut tmp = Vec::with_capacity(max_take);
                 for _ in 0..max_take {
                     if let Some(b) = q.pop_front() {

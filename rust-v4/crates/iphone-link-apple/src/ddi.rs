@@ -144,7 +144,7 @@ pub fn is_valid_ddi_dir(kind: Kind, dir: &Path) -> bool {
     if !kind.files().iter().all(|f| is_non_empty_file(&dir.join(f))) {
         return false;
     }
-    plist::from_file(dir.join("BuildManifest.plist"))
+    plist::from_file::<_, plist::Value>(dir.join("BuildManifest.plist"))
         .ok()
         .and_then(|v| v.into_dictionary())
         .is_some()
@@ -208,7 +208,7 @@ where
         let dest = target_dir.join(filename);
         let already_ok = if *filename == "BuildManifest.plist" {
             is_non_empty_file(&dest)
-                && plist::from_file(&dest)
+                && plist::from_file::<_, plist::Value>(&dest)
                     .ok()
                     .and_then(|v| v.into_dictionary())
                     .is_some()
@@ -280,7 +280,7 @@ where
         }
 
         if *filename == "BuildManifest.plist" {
-            let valid_manifest = plist::from_file(&dest)
+            let valid_manifest = plist::from_file::<_, plist::Value>(&dest)
                 .ok()
                 .and_then(|v| v.into_dictionary())
                 .is_some();

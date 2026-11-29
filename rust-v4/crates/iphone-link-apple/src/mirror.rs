@@ -3,6 +3,7 @@
 //! Latest-Frame-Wins `SubscriberQueue` (`24` frames), Clean Stop & Stealth Dim Auto-Restore,
 //! AAC-ELD -> `zlaac.dll` -> `JitterBuffer` -> WASAPI Audio Routing, and 32-Scenario Smart Auto-Rotate Controller.
 
+use idevice::RsdService as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -492,72 +493,6 @@ pub async fn stream(
         tracing::warn!("screen: no RTCP target in answer; keyframes cannot be requested");
     }
 
-    enum MediaEvent {
-        Video(Vec<u8>),
-        Audio(Vec<u8>),
-        VideoErr(String),
-    }
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel::<MediaEvent>();
-
-    let v_sock = video_udp.try_clone_std().map_err(udp)?;
-    let _ = v_sock.set_nonblocking(false);
-    let _ = v_sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let v_stop = stop_flag.clone();
-    let v_tx = tx.clone();
-    let v_thread = std::thread::Builder::new()
-        .name("mirror-video-rtp".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; 65536];
-            while !v_stop.load(Ordering::Relaxed) {
-                match v_sock.recv(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        let _ = v_tx.send(MediaEvent::Video(buf[..n].to_vec()));
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
-                    Err(e) => {
-                        let _ = v_tx.send(MediaEvent::VideoErr(format!("video: {e:?}")));
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .map_err(|e| format!("video thread: {e}"))?;
-
-    let a_sock = audio_udp.try_clone_std().map_err(udp)?;
-    let _ = a_sock.set_nonblocking(false);
-    let _ = a_sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let a_stop = stop_flag.clone();
-    let a_tx = tx;
-    let a_thread = std::thread::Builder::new()
-        .name("mirror-audio-rtp".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; 16384];
-            while !a_stop.load(Ordering::Relaxed) {
-                match a_sock.recv(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        let _ = a_tx.send(MediaEvent::Audio(buf[..n].to_vec()));
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                    _ => {}
-                }
-            }
-        })
-        .map_err(|e| format!("audio thread: {e}"))?;
-
     let mut depack = HevcDepacketizer::new();
     let mut au = Vec::new();
     let mut picker = SsrcPicker::new();
@@ -570,9 +505,27 @@ pub async fn stream(
     let mut video_seq = 0u32;
 
     let result = loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(MediaEvent::VideoErr(e)) => break Err(e),
-            Ok(MediaEvent::Video(dg)) => {
+        enum Ev {
+            Video(Vec<u8>),
+            Audio(Vec<u8>),
+            VideoErr(String),
+            Tick,
+        }
+        let ev = tokio::select! {
+            res = video_udp.recv() => match res {
+                Ok(dg) if !dg.data.is_empty() => Ev::Video(dg.data),
+                Ok(_) => Ev::Tick,
+                Err(e) => Ev::VideoErr(format!("video: {e:?}")),
+            },
+            res = audio_udp.recv() => match res {
+                Ok(dg) if !dg.data.is_empty() => Ev::Audio(dg.data),
+                _ => Ev::Tick,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(50)) => Ev::Tick,
+        };
+        match ev {
+            Ev::VideoErr(e) => break Err(e),
+            Ev::Video(dg) => {
                 video_at = Instant::now();
                 if is_rtcp(&dg) {
                     continue;
@@ -622,7 +575,7 @@ pub async fn stream(
                     );
                 }
             }
-            Ok(MediaEvent::Audio(dg)) => {
+            Ev::Audio(dg) => {
                 if is_rtcp(&dg) {
                     continue;
                 }
@@ -633,8 +586,7 @@ pub async fn stream(
                     }
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+            Ev::Tick => {}
         }
 
         if last_ask.elapsed() >= Duration::from_millis(200) {
@@ -648,7 +600,7 @@ pub async fn stream(
                 };
                 fir_seq = fir_seq.wrapping_add(1);
                 let req = build_keyframe_request(r.ours, "iphonelink", media, &[block], fir_seq);
-                let _ = video_udp.send_to(r.port, &req).await;
+                let _ = video_udp.send_to(r.port, req).await;
             }
         }
 
@@ -659,14 +611,11 @@ pub async fn stream(
             }
             if let Some(r) = audio_rtcp {
                 let rr = build_rtcp_receiver_report_sdes(r.ours, r.theirs, audio_seq, "iphonelink");
-                let _ = audio_udp.send_to(r.port, &rr).await;
+                let _ = audio_udp.send_to(r.port, rr).await;
             }
         }
     };
 
-    stop_flag.store(true, Ordering::Relaxed);
-    let _ = v_thread.join();
-    let _ = a_thread.join();
     let _ = tokio::time::timeout(Duration::from_secs(3), client.stop_media_stream()).await;
     result
 }
