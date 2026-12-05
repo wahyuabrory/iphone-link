@@ -1,57 +1,30 @@
-__pycache__/
-*.py[cod]
-build/
-dist/
-release/
-*.log
-.playwright-mcp/
-.venv/
-venv/
-.vscode/
-.idea/
-*.plist
-*.pairrecord
-pair_records/
-*.egg-info/
-scratch/
-.pane_webview_storage/
+# Cargo build artifacts and local toolchain/vendor overrides
+/target/
+/.cargo/
+/vendor/
+
+# Release packaging output
+/dist/
+/release/
 *.zip
 
-# Debug, OCR Temporary artifacts & Personal state files
-debug_ocr_*
-debug_metrics.json
-typed_history.json
+# Editor and OS files
+.vscode/
+.idea/
+*.log
+
+# Runtime state, pairing records, and local secrets (never commit)
+*.plist
+*.pairrecord
+*.dpapi
+pair_records/
 user_settings.json
 wifi_state.json
-.audio_worker.pid
-
-# Development Reports & Packaging
-LAPORAN_PENGEMBANGAN/
-LAPORAN_*.md
-packaging/
-*.egg-info/
-
-
-self_test_result.json
-
-# Reference clones
-ref/
-
-# Rust v4 build artifacts
-/rust-v4/target/
-rust-v4/target/
-
-# Runtime caches, transient files, & local test artifacts
+typed_history.json
+device_cache.json
 sequoia_last_blur.bin
 *.bin.tmp
-self_test_cli_result.json
-self_test_v4_result.json
-device_cache.json
-iPhone Link.exe.WebView2/
-
-# Local Cargo toolchain config, vendor cache, & DPAPI blobs
-.cargo/
-rust-v4/.cargo/
-rust-v4/vendor/
-*.dpapi
-
+debug_ocr_*
+debug_metrics.json
+self_test_*.json
+scratch/

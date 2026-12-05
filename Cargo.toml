@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/iphone-link-apple",
+    "crates/iphone-link-video",
+    "crates/iphone-link-audio",
+    "crates/iphone-link-vcam",
+    "apps/iphone-link-desktop",
+]
+
+[workspace.dependencies]
+idevice = { version = "=0.1.68", path = "vendor/idevice", default-features = false, features = [
+    "ring",
+    "amfi",
+    "usbmuxd",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "display_stream",
+    "mobile_image_mounter",
+    "tss",
+    "cryptexd",
+    "remote_pairing",
+    "springboardservices",
+    "notification_proxy",
+    "house_arrest",
+    "installation_proxy",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+plist = "1.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.release.package."*"]
+opt-level = "s"

@@ -1,0 +1,20 @@
+[package]
+name = "iphone-link-desktop"
+version = "6.0.0"
+edition = "2021"
+
+[[bin]]
+name = "iphone-link"
+path = "src/main.rs"
+
+[dependencies]
+iphone-link-apple = { path = "../../crates/iphone-link-apple" }
+iphone-link-video = { path = "../../crates/iphone-link-video" }
+iphone-link-audio = { path = "../../crates/iphone-link-audio" }
+serde_json = "1.0"
+png = "0.18"
+zune-jpeg = "0.5"
+slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030", "raw-window-handle-06"] }
+
+[build-dependencies]
+slint-build = "1"

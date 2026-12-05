@@ -4,10 +4,11 @@
 
 <h1>iPhone Link</h1>
 
-<p>Use your iPhone or iPad right from your Windows PC, over USB or Wi-Fi.</p>
+<p>Mirror and control your iPhone or iPad from Windows over USB or Wi-Fi.</p>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563EB?style=flat-square" alt="License GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/Version-v6.0.0-111827?style=flat-square" alt="Version 6.0.0">
   <img src="https://img.shields.io/badge/Windows-10_%26_11_(64--bit)-0078D4?style=flat-square" alt="Windows 10 and 11 64-bit">
 </p>
 
@@ -15,103 +16,80 @@
 
 ---
 
-iPhone Link puts your iPhone screen in a lightweight Windows window. You can click, scroll, type, copy-paste, and drop files onto your phone without jailbreaking it.
+iPhone Link runs your iPhone screen in a native Windows window. Click, scroll, type, copy-paste, drop files, stream AirPlay audio, or publish your phone as a Windows virtual camera without jailbreaking.
 
-This is a personal fork of [iPhone Link](https://github.com/kelvindaniyar/iphone-link) by **Kelvin Daniyar (`@kelvindaniyar`)**, with tweaks focused on smoother daily control and drag-and-drop.
+This is a fork of [iPhone Link](https://github.com/kelvindaniyar/iphone-link) by **Kelvin Daniyar (`@kelvindaniyar`)**. See [CHANGELOG.md](CHANGELOG.md) for v6.0.0 changes.
 
-## What works on your device
+## Install and update
 
-- **iPhone or iPad on iOS 27+:** Full screen mirroring and full remote control over USB or Wi-Fi (mouse, touchpad, keyboard, pinch zoom, clipboard sync, file drop, and PIN unlock).
-- **iPhone or iPad on iOS 17 to 26:** Screen and audio mirroring over Wi-Fi via built-in AirPlay. Mouse and keyboard control are not available on iOS 17 to 26 because Apple restricts remote input to iOS 27+.
-- **PC:** Windows 10 or Windows 11 (64-bit). On Windows 10, you need the Apple USB driver and Microsoft HEVC Video Extension for USB/Wi-Fi HEVC mode.
+iPhone Link ships as a single self-contained executable (`iPhone-Link-v6.0.0.exe`) with all runtime DLLs embedded.
 
-## What this fork improves
+- **Run directly:** Download `iPhone-Link-v6.0.0.exe` and open it.
+- **Install or update in one step:** Run `iPhone-Link-v6.0.0.exe --install` (or click **Check for Updates > Install Update** in Settings). It installs to `C:\Program Files\iPhone Link\`, registers the virtual camera driver automatically, and preserves all Wi-Fi pairings, PINs, and settings.
 
-Compared to upstream `kelvindaniyar/iphone-link`, this fork focuses on how the app feels when you use it all day:
+## Compatibility
 
-- **Cleaner taps and drags.** Small mouse slips during a click no longer turn into accidental drags, so double-tapping to like posts or hitting small buttons works reliably. If you Alt-Tab away mid-drag, the touch releases cleanly instead of getting stuck.
-- **Better scrolling and swiping.** Scrolling stops where you let go instead of sliding past. Two-finger touchpad swipes no longer open apps by accident, and swiping up from the bottom bar to go Home takes much less effort.
-- **Pinch to zoom and right-click drag.** Hold `Ctrl` and scroll to pinch-zoom in Photos or Maps. Right-click and hold to long-press, then move the mouse to drag app icons or photos.
-- **Drag and drop from anywhere.** Drop files from File Explorer, or drag images, links, and text straight from Chrome or other apps onto the iPhone window. A dotted border appears while you hover, images paste straight into chats or notes, and larger files show upload progress as they transfer.
-- **Smoother unlock and settings.** Face ID fallback to PIN unlock handles the keypad more reliably and warns you if no PIN is saved. Sliders in Settings stay responsive instead of freezing while dragged.
+- **iPhone or iPad on iOS 27+:** Full HEVC mirroring and remote input over USB or Wi-Fi (mouse, touchpad, keyboard, pinch zoom, clipboard sync, file drop, PIN unlock, and AirPlay).
+- **iPhone or iPad on iOS 17 to 26:** Wi-Fi AirPlay H.264 video and AAC audio mirroring, plus optional HID-only CoreDevice control when iOS accepts `UniversalHIDService` without `DisplayService`.
+- **Windows:** Windows 10 or Windows 11 (64-bit). Windows 10 requires the Apple USB driver and the Microsoft HEVC Video Extension for CoreDevice HEVC mode.
 
 ## Everyday controls
 
-| Action | How to do it |
+| Action | Shortcut or gesture |
 |---|---|
 | Tap or drag | Left-click or left-click and drag |
-| Long press (and drag) | Right-click and hold, then move to drag |
+| Long press and drag | Right-click and hold, then move |
 | Scroll | Mouse wheel or two-finger touchpad scroll |
 | Pinch to zoom | Hold `Ctrl` + scroll wheel |
-| Go Home | Swipe up from the bottom bar |
+| Go Home | `Alt + H` or swipe up from the bottom bar |
 | Go back | `Alt + Left` |
+| Restart connection (Auto mode) | `Alt + R` |
 | Copy, paste, undo, redo | `Ctrl + C`, `Ctrl + V`, `Ctrl + Z`, `Ctrl + Y` |
 | Lock / wake and unlock | `Alt + L` / `Alt + U` |
-| Dim iPhone screen (Stealth Dim) | `Alt + D` |
+| Dim iPhone screen (Stealth) | `Alt + D` |
 | Copy text from screen (OCR) | `Alt + C` |
-| Toggle landscape / mute audio | `Alt + H` / `Alt + M` |
+| Mute audio | `Alt + M` |
 | Toggle keyboard forwarding | `Ctrl + K` |
 | Fullscreen | `F11` |
 
-## Updating without losing your Wi-Fi pairing
-
-If iPhone Link is already installed in `C:\Program Files\iPhone Link\`, your Wi-Fi pairing, settings, and device cache live separately in `%LOCALAPPDATA%\iPhoneLink\`. You can swap in a newer build without plugging in a cable to pair again:
-
-1. Close any running `iPhone Link.exe` or `iphone-link-v4.exe`.
-2. Open PowerShell as Administrator and replace the executable:
-   ```powershell
-   Copy-Item -Force "rust-v4\target\release\iphone-link-v4.exe" "C:\Program Files\iPhone Link\iPhone Link.exe"
-   ```
-3. Open iPhone Link from your usual shortcut. Your paired iPhone and settings load automatically.
-
-If you run the executable from a normal writable folder (such as `rust-v4\target\debug\`), it runs in portable mode and stores its config files next to the `.exe`.
-
----
-
-## For developers
-
-### Architecture at a glance
-
-The active app lives in `rust-v4/` and builds into a single native Windows binary (`iphone-link-v4.exe`) with no WebView2, no Python, and no PowerShell runtime.
-
-- **UI and windowing:** Slint software renderer composited onto a single Win32 DirectComposition HWND, with DWM acrylic backdrop, floating hover bar, standalone Settings window, and an in-process COM `IDropTarget` for OLE drag-and-drop.
-- **Apple protocol stack:** Native Rust CoreDevice USB and Wi-Fi RemotePairing tunnel, `DisplayService` HEVC streaming, `UniversalHID` 5-contact multitouch and keyboard reports, `Indigo` hardware buttons, pasteboard sync, HouseArrest AFC file transfer, and an AirPlay H.264/AAC receiver.
-- **Media:** Windows Media Foundation HEVC hardware decode, D3D11 NV12 shaders, automatic orientation detection, and WASAPI audio output (`playfair.dll` and `zlaac.dll` live in `rust-v4/bins/`).
-
-### Build from source
+## Build from source
 
 Run Cargo from the repository root:
 
 ```powershell
-# Fast compile check (must pass with zero warnings)
-cargo check --manifest-path rust-v4/Cargo.toml --bin iphone-link-v4
+# Compile check (zero warnings)
+cargo check --workspace
 
-# Run debug build
-cargo run --manifest-path rust-v4/Cargo.toml --bin iphone-link-v4
+# Property tests (loopback only)
+$env:IPHONE_LINK_TEST_LOOPBACK_ONLY='1'
+cargo test --workspace prop_
 
-# Build release binary -> rust-v4/target/release/iphone-link-v4.exe
-cargo build --release --manifest-path rust-v4/Cargo.toml --bin iphone-link-v4
+# Build single standalone release executable -> dist/iPhone-Link-v6.0.0.exe
+.\scripts\build-release.ps1 -Version v6.0.0
 ```
 
-Note on dependencies: `rust-v4/Cargo.toml` resolves `idevice` from a local gitignored shim at `rust-v4/vendor/idevice` (wrapping `idevice = "=0.1.68"`). On a fresh clone without that folder, restore the local shim or point `idevice` directly at crates.io `idevice = "=0.1.68"`.
+`Cargo.toml` resolves `idevice` from the local gitignored shim at `vendor/idevice` (wrapping `idevice = "=0.1.68"`). On a fresh clone without that folder, point `idevice` in `Cargo.toml` directly to crates.io `idevice = "=0.1.68"`.
 
-### Repository layout
+## Repository layout
 
-- `rust-v4/apps/iphone-link-desktop/`: Desktop shell, DirectComposition host, input physics, OLE drag-and-drop, OCR, and Slint UI.
-- `rust-v4/crates/iphone-link-apple/`: CoreDevice tunnel, RemotePairing, HID, pasteboard, AFC upload, and AirPlay server.
-- `rust-v4/crates/iphone-link-video/`: Media Foundation HEVC decoder, D3D11 presentation, and autorotate.
-- `rust-v4/crates/iphone-link-audio/`: Jitter buffer, AAC decode (`zlaac.dll`), and WASAPI output.
-- `handset/`: Legacy Python/WebView2 codebase kept as read-only reference.
-- `AGENTS.md`: Working instructions and symbol pointers for coding agents.
-
----
+- `apps/iphone-link-desktop/`: Slint UI, DirectComposition host, input router, OLE drag-and-drop, OCR, and local HTTP router.
+- `crates/iphone-link-apple/`: CoreDevice USB and Wi-Fi RemotePairing tunnel, HID reports, pasteboard, AFC file upload, and AirPlay server.
+- `crates/iphone-link-video/`: Media Foundation HEVC/H.264 decoder, D3D11 NV12 presentation, autorotate, and virtual camera shared-memory host.
+- `crates/iphone-link-audio/`: Jitter buffer, AAC decode (`zlaac.dll`), and WASAPI output.
+- `crates/iphone-link-vcam/`: Windows Media Foundation virtual camera COM DLL (`iphone_link_vcam.dll`).
+- `bins/`: Runtime DLLs (`playfair.dll`, `zlaac.dll`).
+- `scripts/`: Release build and packaging scripts (`build-release.ps1`).
+- `tools/`: Pure-Rust Windows GNU toolchain wrapper (`rustc_wrap.rs`, `coff_dlltool.rs`).
+- `assets/`: Application icon and logos.
+- `AGENTS.md`: Coding agent instructions and module pointers.
+- `CONTRIBUTING.md`: Contribution guide for local builds, issue reports, and pull requests.
 
 ## Credits and license
 
-Big thanks to **[Kelvin Daniyar (`@kelvindaniyar`)](https://github.com/kelvindaniyar)** for building the original iPhone Link and sharing it under GPL-3.0. Almost all of the heavy lifting behind the pure-Rust CoreDevice, DirectComposition, and AirPlay stack is his work.
+Created originally by **[Kelvin Daniyar (`@kelvindaniyar`)](https://github.com/kelvindaniyar)** and released under GPL-3.0.
 
 - Original repository: [kelvindaniyar/iphone-link](https://github.com/kelvindaniyar/iphone-link)
-- Official website: [kelvindaniyar.github.io/iphone-link](https://kelvindaniyar.github.io/iphone-link/)
+- Project site: [kelvindaniyar.github.io/iphone-link](https://kelvindaniyar.github.io/iphone-link/)
 - Support Kelvin Daniyar: [Saweria](https://saweria.co/kelvindaniyar)
 
 Upstream open-source projects credited under GPL-3.0:
@@ -119,4 +97,4 @@ Upstream open-source projects credited under GPL-3.0:
 - [jkcoxson/idevice](https://github.com/jkcoxson/idevice)
 - [doronz88/pymobiledevice3](https://github.com/doronz88/pymobiledevice3)
 
-Modified from upstream on 2026-11-29 by `@wahyuabrory`. Released under the **GNU General Public License v3.0** ([LICENSE](LICENSE)).
+Fork maintained by `@wahyuabrory`. Licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)).

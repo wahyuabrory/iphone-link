@@ -1,0 +1,8 @@
+[package]
+name = "iphone-link-vcam"
+version = "6.0.0"
+edition = "2021"
+
+[lib]
+name = "iphone_link_vcam"
+crate-type = ["cdylib"]
