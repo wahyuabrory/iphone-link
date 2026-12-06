@@ -71,7 +71,7 @@ impl RtspReader {
                         || e.kind() == io::ErrorKind::TimedOut
                         || e.kind() == io::ErrorKind::Interrupted =>
                 {
-                    let _ = wait_tcp_readable(stream, 50);
+                    let _ = wait_tcp_readable(stream, 15);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -128,7 +128,7 @@ impl RtspReader {
         let path = parts.next().unwrap_or("").to_string();
 
         let mut headers = HashMap::new();
-        for line in lines {
+        for line in lines.take(64) {
             if let Some((k, v)) = line.split_once(':') {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
@@ -221,7 +221,18 @@ impl RtspResponse {
     pub fn encode(&self, cseq: Option<&str>) -> Vec<u8> {
         // Tahap 256 Pilar 1 (1:1 zenlink-airplay/src/rtsp.rs:66-73):
         // Status line -> CSeq -> Server: AirTunes/220.68 -> extra headers -> Content-Length.
-        let cseq_val = cseq.unwrap_or("0");
+        // Sanitize CSeq strictly to ASCII digits to prevent CRLF header injection.
+        let cseq_clean: String = cseq
+            .unwrap_or("0")
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(16)
+            .collect();
+        let cseq_val = if cseq_clean.is_empty() {
+            "0"
+        } else {
+            cseq_clean.as_str()
+        };
         let mut head = format!(
             "RTSP/1.0 {} {}\r\nCSeq: {cseq_val}\r\nServer: {SERVER_HEADER}\r\n",
             self.status_code, self.reason

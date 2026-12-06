@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! iPhone Link v6.0.0 native Windows desktop entry point.
+//! iPhone Link v6.1.0 native Windows desktop entry point.
 
 pub mod dcomp_presenter;
 pub mod i18n;
@@ -8,7 +8,9 @@ pub mod native_input;
 pub mod native_ui;
 pub mod native_video_pipeline;
 pub mod ocr_engine;
+pub mod qr_code;
 pub mod runtime_assets;
+pub mod safari_cam;
 pub mod server_v4;
 pub mod tray_native;
 pub mod updater;

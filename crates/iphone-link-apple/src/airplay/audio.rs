@@ -5,7 +5,7 @@
 //!    with WinSock2 `SIO_UDP_CONNRESET = FALSE`, 2-fd `WSAPoll`, & RAII `winmm::timeBeginPeriod(1)`.
 //! 2. Sequence reorder queue (`DEPTH = 3`, ~32 ms max wait) handling Wi-Fi jitter at ultra-low latency.
 //! 3. Per-packet Windows CNG `AES-128-CBC` decryption (`sess.aeskey` + `sess.eiv`, whole 16B blocks only,
-//!    trailing `< 16B` untouched — 1:1 `zenlink-airplay/src/audio.rs:48-56`).
+//!    trailing `< 16B` untouched - 1:1 `zenlink-airplay/src/audio.rs:48-56`).
 //! 4. Offline Multi-Codec Decoder -> 44.1 kHz 16-bit interleaved stereo PCM:
 //!    - `ct = 1`: Raw LPCM 16-bit big-endian stereo (pure Rust)
 //!    - `ct = 2`: Apple Lossless ALAC 16-bit stereo (pure Rust uncompressed + compressed Rice/LPC)
@@ -19,7 +19,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::io;
-use std::net::UdpSocket;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -30,10 +30,19 @@ use std::time::{Duration, Instant};
 use crate::win_cng::Aes128CbcKey;
 
 use super::{
-    add_trace_audio_dropped_packets, add_trace_audio_played_samples, disable_udp_connreset,
-    inc_trace_audio_ctrl_rx, inc_trace_audio_data_rx, inc_trace_audio_decode_error,
-    inc_trace_audio_decoded, record_airplay_trace, set_trace_audio_codec, wait_two_udps_readable,
+    add_trace_audio_dropped_packets, add_trace_audio_played_samples, configure_low_latency_udp,
+    disable_udp_connreset, inc_trace_audio_ctrl_rx, inc_trace_audio_data_rx,
+    inc_trace_audio_decode_error, inc_trace_audio_decoded, is_private_lan_ip,
+    record_airplay_trace, secure_zeroize, set_trace_audio_codec, wait_two_udps_readable,
 };
+
+#[inline]
+fn normalize_udp_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
 
 /// Output sample rate for AirPlay `waveOut` playback (matches iOS AirPlay 44.1 kHz standard).
 pub const AIRPLAY_AUDIO_RATE: u32 = 44_100;
@@ -42,13 +51,14 @@ pub const ASC_AAC_ELD_44K: [u8; 4] = [0xF8, 0xE8, 0x50, 0x00];
 /// AudioSpecificConfig for AAC-LC 44.1 kHz stereo (AOT=2, freqIdx=4, ch=2).
 pub const ASC_AAC_LC_44K: [u8; 2] = [0x12, 0x10];
 
-/// Tahap 259 Pilar 2: Tight reorder depth (`3` packets = ~32 ms max wait vs 65 ms previously).
-pub const REORDER_DEPTH: usize = 3;
+/// Adaptive reorder depth (`4` packets + `26 ms` deadline + RTCP `0x80 0xD5` retransmit).
+pub const REORDER_DEPTH: usize = 4;
+const REORDER_MAX_WAIT_MS: u64 = 26;
 /// Adaptive Lip Sync offset added to AirPlay audio target when Lip Sync is ON (`+55 ms`) so
 /// audio aligns tightly with hardware WebCodecs `optimizeForLatency: true` H.264 video (~80-110 ms).
 pub const AIRPLAY_LIPSYNC_OFFSET_MS: u32 = 55;
 const ZLAAC_CAP_FRAMES: usize = 8192;
-const WAVEOUT_SLOTS: usize = 24;
+const WAVEOUT_SLOTS: usize = 48;
 /// Stereo frames required for a full 0% -> 100% zipper-free smooth volume ramp (~5 ms @ 44.1 kHz).
 const GAIN_RAMP_FRAMES: i32 = 220;
 const GAIN_UNITY_Q15: i32 = 32_768;
@@ -381,37 +391,126 @@ fn codec_label_for_ct(ct: u64) -> &'static str {
 }
 
 // ============================================================================
-// RTP Sequence Reorder Buffer (`DEPTH = 3`, ~32 ms max wait)
+// RTP Sequence Reorder Buffer (`DEPTH = 4`, `26 ms` deadline, RTCP 0xD5 Resend)
 // ============================================================================
 
 #[derive(Default)]
 struct RtpReorderQueue {
     next: Option<u16>,
     pending: HashMap<u16, Vec<u8>>,
+    gap_since: Option<Instant>,
+    last_resend_seq: Option<u16>,
+    last_resend_at: Option<Instant>,
+    stale_streak: u8,
 }
 
 impl RtpReorderQueue {
     fn clear(&mut self) {
         self.next = None;
         self.pending.clear();
+        self.gap_since = None;
+        self.last_resend_seq = None;
+        self.last_resend_at = None;
+        self.stale_streak = 0;
     }
 
-    fn push(&mut self, seq: u16, packet: Vec<u8>) -> Vec<Vec<u8>> {
+    fn push(
+        &mut self,
+        seq: u16,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> (Vec<Vec<u8>>, Option<(u16, u16)>) {
         let next = *self.next.get_or_insert(seq);
-        if seq.wrapping_sub(next) > 0x8000 {
-            return Vec::new();
+        let diff = seq.wrapping_sub(next);
+        if diff > 0x8000 {
+            // Backward / duplicate packet. If iOS reset its RTP seq stream without RTSP FLUSH,
+            // resync cleanly after 16 consecutive "old" packets instead of permanent silence.
+            self.stale_streak = self.stale_streak.saturating_add(1);
+            if self.stale_streak >= 16 {
+                self.pending.clear();
+                self.gap_since = None;
+                self.stale_streak = 0;
+                self.next = Some(seq.wrapping_add(1));
+                return (vec![packet], None);
+            }
+            return (Vec::new(), None);
         }
+        self.stale_streak = 0;
+        if diff > 128 {
+            // Large forward sequence jump (e.g. long silence pause): resync directly instead of
+            // burning thousands of loop steps.
+            self.pending.clear();
+            self.gap_since = None;
+            self.next = Some(seq.wrapping_add(1));
+            return (vec![packet], None);
+        }
+
         self.pending.insert(seq, packet);
         let mut out = Vec::new();
+        let mut resend_req: Option<(u16, u16)> = None;
         loop {
             let n = self.next.unwrap();
             if let Some(p) = self.pending.remove(&n) {
                 out.push(p);
-            } else if self.pending.len() <= REORDER_DEPTH {
-                return out;
+                self.next = Some(n.wrapping_add(1));
+                self.gap_since = None;
+            } else if self.pending.is_empty() {
+                self.gap_since = None;
+                break;
+            } else {
+                let gap_started = *self.gap_since.get_or_insert(now);
+                let timed_out = now.duration_since(gap_started)
+                    >= Duration::from_millis(REORDER_MAX_WAIT_MS);
+                if self.pending.len() <= REORDER_DEPTH && !timed_out {
+                    // Request RTCP retransmit (`0x80 0xD5`) for missing packet(s) immediately
+                    // (rate-limited per missing seq so Wi-Fi loss heals in 2-6 ms).
+                    let should_req = self.last_resend_seq != Some(n)
+                        || self
+                            .last_resend_at
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(12));
+                    if should_req {
+                        let miss_count = diff.clamp(1, REORDER_DEPTH as u16);
+                        self.last_resend_seq = Some(n);
+                        self.last_resend_at = Some(now);
+                        resend_req = Some((n, miss_count));
+                    }
+                    break;
+                }
+                self.next = Some(n.wrapping_add(1));
+                self.gap_since = Some(now);
             }
-            self.next = Some(n.wrapping_add(1));
         }
+        (out, resend_req)
+    }
+
+    fn flush_expired(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        if self.pending.is_empty() {
+            self.gap_since = None;
+            return Vec::new();
+        }
+        let Some(gap_started) = self.gap_since else {
+            return Vec::new();
+        };
+        if now.duration_since(gap_started) < Duration::from_millis(REORDER_MAX_WAIT_MS) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut steps = 0usize;
+        while !self.pending.is_empty() && steps < 64 {
+            steps += 1;
+            let n = self.next.unwrap();
+            if let Some(p) = self.pending.remove(&n) {
+                out.push(p);
+                self.next = Some(n.wrapping_add(1));
+                self.gap_since = None;
+            } else {
+                self.next = Some(n.wrapping_add(1));
+            }
+        }
+        if !self.pending.is_empty() {
+            self.gap_since = Some(now);
+        }
+        out
     }
 }
 
@@ -947,6 +1046,9 @@ pub struct AirPlayAudioJitterQueue {
     pending_samples: usize,
     prefilled: bool,
     prefill_started_at: Option<Instant>,
+    rebuffer_target_ms: Option<u32>,
+    excess_streak: u8,
+    fade_in_next: bool,
     gain_ramp: SmoothGainRamp,
     pub total_dropped_packets: u64,
 }
@@ -964,6 +1066,9 @@ impl AirPlayAudioJitterQueue {
             pending_samples: 0,
             prefilled: false,
             prefill_started_at: None,
+            rebuffer_target_ms: None,
+            excess_streak: 0,
+            fade_in_next: false,
             gain_ramp: SmoothGainRamp::new(get_airplay_audio_volume(), is_airplay_audio_muted()),
             total_dropped_packets: 0,
         }
@@ -974,14 +1079,17 @@ impl AirPlayAudioJitterQueue {
         self.pending_samples = 0;
         self.prefilled = false;
         self.prefill_started_at = None;
+        self.rebuffer_target_ms = None;
+        self.excess_streak = 0;
+        self.fade_in_next = false;
     }
 
     pub fn pending_samples(&self) -> usize {
         self.pending_samples
     }
 
-    /// Pushes one decoded stereo PCM packet (`i16` interleaved), applies Smooth Drift Trimming
-    /// whenever `in_flight_samples + pending_samples > effective_cap_samples`, and returns
+    /// Pushes one decoded stereo PCM packet (`i16` interleaved), applies hysteresis Smooth Drift
+    /// Trimming whenever excess persists above `effective_cap_samples`, and returns
     /// `(dropped_now, queued_ms, target_ms)`.
     pub fn push_packet(
         &mut self,
@@ -1010,21 +1118,35 @@ impl AirPlayAudioJitterQueue {
         cap_ms: u32,
     ) -> u64 {
         let cap_samples = ms_to_stereo_samples(cap_ms, self.sample_rate).max(960);
+        let hard_cap_samples =
+            ms_to_stereo_samples(cap_ms.saturating_add(30), self.sample_rate).max(cap_samples);
         let trim_to_samples = ms_to_stereo_samples(target_ms.saturating_add(20), self.sample_rate)
             .min(cap_samples)
             .max(960);
+        let total = in_flight_samples.saturating_add(self.pending_samples);
         let mut dropped_now = 0u64;
-        if in_flight_samples.saturating_add(self.pending_samples) > cap_samples {
-            while in_flight_samples.saturating_add(self.pending_samples) > trim_to_samples
-                && self.pending.len() > 1
-            {
-                if let Some(old) = self.pending.pop_front() {
-                    self.pending_samples = self.pending_samples.saturating_sub(old.len());
-                    dropped_now = dropped_now.saturating_add(1);
-                } else {
-                    break;
+        if total > cap_samples {
+            self.excess_streak = self.excess_streak.saturating_add(1);
+            // Require 3 consecutive excess observations (or hard cap +30 ms) so transient Wi-Fi
+            // packet clumps are absorbed cleanly instead of causing unnecessary skips.
+            if self.excess_streak >= 3 || total > hard_cap_samples {
+                while in_flight_samples.saturating_add(self.pending_samples) > trim_to_samples
+                    && self.pending.len() > 1
+                {
+                    if let Some(old) = self.pending.pop_front() {
+                        self.pending_samples = self.pending_samples.saturating_sub(old.len());
+                        dropped_now = dropped_now.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if dropped_now > 0 {
+                    self.fade_in_next = true;
+                    self.excess_streak = 0;
                 }
             }
+        } else {
+            self.excess_streak = 0;
         }
         if dropped_now > 0 {
             self.total_dropped_packets = self.total_dropped_packets.saturating_add(dropped_now);
@@ -1042,7 +1164,22 @@ impl AirPlayAudioJitterQueue {
     ) -> (Vec<Vec<i16>>, u64, u32, u32) {
         let (target_ms, cap_ms) = current_airplay_audio_targets();
         let dropped_now = self.trim_drift_if_needed(in_flight_samples, target_ms, cap_ms);
-        if self.pending.is_empty() || max_slots_available == 0 {
+        if self.pending.is_empty() {
+            // If speaker fully drained during a Wi-Fi hiccup, softly cushion 2-3 packets (~30 ms)
+            // on the next arrival instead of machine-gunning repeated 1-packet underruns.
+            if self.prefilled && in_flight_samples == 0 {
+                self.prefilled = false;
+                self.prefill_started_at = None;
+                self.rebuffer_target_ms = Some(target_ms.min(33).max(20));
+                self.fade_in_next = true;
+            }
+            let queued_ms = stereo_samples_to_ms(
+                in_flight_samples.saturating_add(self.pending_samples),
+                self.sample_rate,
+            );
+            return (Vec::new(), dropped_now, queued_ms, target_ms);
+        }
+        if max_slots_available == 0 {
             let queued_ms = stereo_samples_to_ms(
                 in_flight_samples.saturating_add(self.pending_samples),
                 self.sample_rate,
@@ -1050,10 +1187,11 @@ impl AirPlayAudioJitterQueue {
             return (Vec::new(), dropped_now, queued_ms, target_ms);
         }
 
-        let target_samples = ms_to_stereo_samples(target_ms, self.sample_rate);
+        let prefill_ms = self.rebuffer_target_ms.unwrap_or(target_ms);
+        let target_samples = ms_to_stereo_samples(prefill_ms, self.sample_rate);
         if !self.prefilled {
             let started = *self.prefill_started_at.get_or_insert(now);
-            let wait_limit = Duration::from_millis((target_ms as u64).saturating_add(20));
+            let wait_limit = Duration::from_millis((prefill_ms as u64).saturating_add(20));
             if self.pending_samples < target_samples && now.duration_since(started) < wait_limit {
                 let queued_ms = stereo_samples_to_ms(
                     in_flight_samples.saturating_add(self.pending_samples),
@@ -1063,13 +1201,14 @@ impl AirPlayAudioJitterQueue {
             }
             self.prefilled = true;
             self.prefill_started_at = None;
+            self.rebuffer_target_ms = None;
         }
 
-        // Keep OS driver in-flight queue bounded to ~max(target_ms, 35 ms) <= cap_ms so:
-        // (1) speaker never underruns (>= 35 ms cushion), AND
+        // Keep OS driver in-flight queue bounded to ~max(target_ms, 45 ms) <= cap_ms so:
+        // (1) speaker never underruns (>= 45 ms cushion across Wi-Fi jitter ripples), AND
         // (2) sudden bursts stay in `pending` where Smooth Drift Trimming pops excess cleanly, AND
-        // (3) live Volume / Buffer / Lip Sync edits take effect within ~35 ms with 0 dropout!
-        let in_flight_budget_ms = target_ms.max(35).min(cap_ms);
+        // (3) live Volume / Buffer / Lip Sync edits take effect quickly with 0 dropout!
+        let in_flight_budget_ms = target_ms.max(45).min(cap_ms);
         let in_flight_budget_samples =
             ms_to_stereo_samples(in_flight_budget_ms, self.sample_rate).max(1920);
         let vol = get_airplay_audio_volume();
@@ -1086,6 +1225,17 @@ impl AirPlayAudioJitterQueue {
             self.pending_samples = self.pending_samples.saturating_sub(block.len());
             if block.is_empty() {
                 continue;
+            }
+            if self.fade_in_next {
+                self.fade_in_next = false;
+                // Click-free 32-frame (~0.7 ms) linear micro-fade-in after underrun or drift trim.
+                let fade_frames = (block.len() / 2).min(32);
+                for f in 0..fade_frames {
+                    let num = (f as i32) + 1;
+                    let den = (fade_frames as i32) + 1;
+                    block[f * 2] = ((block[f * 2] as i32) * num / den) as i16;
+                    block[f * 2 + 1] = ((block[f * 2 + 1] as i32) * num / den) as i16;
+                }
             }
             self.gain_ramp.apply_stereo_in_place(&mut block, vol, muted);
             in_flight_samples = in_flight_samples.saturating_add(block.len());
@@ -1651,11 +1801,299 @@ mod waveout_native {
             self.hwo = ptr::null_mut();
         }
     }
+
+    /// Detects an installed 2-channel virtual audio cable playback endpoint (`CABLE Input` / VB-Cable
+    /// or VoiceMeeter) so Wireless iPhone Mic audio feeds cleanly into Google Meet / Zoom / Discord.
+    pub fn find_virtual_cable_device() -> Option<(u32, String)> {
+        let devs = enumerate_output_devices();
+        // Priority 1: Exact 2-channel VB-Cable playback input (`CABLE Input`)
+        for (id, name) in &devs {
+            let low = name.to_ascii_lowercase();
+            if low.contains("cable input") {
+                return Some((*id, name.clone()));
+            }
+        }
+        // Priority 2: Standard 2-channel VB-Audio endpoint (excluding 16ch variant)
+        for (id, name) in &devs {
+            let low = name.to_ascii_lowercase();
+            if low.contains("vb-audio") && !low.contains("16ch") && !low.contains("16 ch") {
+                return Some((*id, name.clone()));
+            }
+        }
+        // Priority 3: VoiceMeeter virtual input
+        for (id, name) in &devs {
+            let low = name.to_ascii_lowercase();
+            if low.contains("voicemeeter input") {
+                return Some((*id, name.clone()));
+            }
+        }
+        None
+    }
+
+    /// Jitter-buffered real-time WinMM output sink targeting `CABLE Input` (VB-Cable) with a
+    /// dedicated 6 ms pacer thread, 60 ms Wi-Fi jitter cushion, smooth clickless underrun fade,
+    /// and live audio level metering (`level_pct()`).
+    pub struct VirtualCableAudioSink {
+        sample_rate: u32,
+        device_name: String,
+        ring: Arc<Mutex<VecDeque<i16>>>,
+        stop_flag: Arc<AtomicBool>,
+        level_pct: Arc<AtomicU32>,
+        pacer_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    unsafe impl Send for VirtualCableAudioSink {}
+
+    impl VirtualCableAudioSink {
+        pub fn open_virtual_cable(sample_rate: u32) -> Result<Self, String> {
+            let (dev_id, device_name) = find_virtual_cable_device().ok_or_else(|| {
+                "VB-Cable not installed (install free VB-Cable to route iPhone Mic to Meet/Zoom)"
+                    .to_string()
+            })?;
+            let rate = sample_rate.clamp(8000, 96000);
+            let wfx = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 2,
+                n_samples_per_sec: rate,
+                n_avg_bytes_per_sec: rate * 4,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let mut hwo: *mut c_void = ptr::null_mut();
+            let rc = unsafe { waveOutOpen(&mut hwo, dev_id, &wfx, 0, 0, CALLBACK_NULL) };
+            if rc != 0 || hwo.is_null() {
+                return Err(format!(
+                    "Failed to open virtual audio cable '{device_name}' (winmm error {rc})"
+                ));
+            }
+            unsafe {
+                let _ = waveOutSetVolume(hwo, 0xFFFF_FFFF);
+            }
+
+            let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity((rate as usize) / 2)));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let level_pct = Arc::new(AtomicU32::new(0));
+
+            let hwo_raw = hwo as usize;
+            let t_ring = ring.clone();
+            let t_stop = stop_flag.clone();
+            let t_lvl = level_pct.clone();
+            let pacer_thread = std::thread::Builder::new()
+                .name("vbcable-mic-pacer".to_string())
+                .spawn(move || {
+                    crate::wifi::boost_realtime_media_thread_priority(true);
+                    let _timer_res = ScopedTimerResolution::new(1);
+                    let hwo_ptr = hwo_raw as *mut c_void;
+                    let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+                    let mut slots: Vec<WaveSlot> = (0..10).map(|_| WaveSlot::new()).collect();
+                    let block_samples = ((rate as usize) / 100).max(120); // ultra-low-latency 10 ms blocks
+                    let prefill_samples = block_samples * 2; // 20 ms tight Wi-Fi jitter cushion
+                    let target_in_flight = 3usize; // keep 30 ms queued in WinMM for snappy meeting mic latency
+                    let mut primed = false;
+                    let mut last_sample: i16 = 0;
+                    let mut mono_blk = Vec::<i16>::with_capacity(block_samples);
+
+                    while !t_stop.load(Ordering::Acquire) {
+                        // Reclaim completed WinMM buffers using volatile read so --release never caches driver flags
+                        let mut in_flight = 0usize;
+                        for slot in &mut slots {
+                            if slot.in_flight {
+                                let flags = unsafe { ptr::read_volatile(&slot.hdr.dw_flags) };
+                                if (flags & WHDR_DONE) != 0 || (flags & WHDR_INQUEUE) == 0 {
+                                    if slot.prepared || (flags & WHDR_PREPARED) != 0 {
+                                        unsafe {
+                                            let _ = waveOutUnprepareHeader(hwo_ptr, &mut *slot.hdr, hdr_sz);
+                                        }
+                                        slot.prepared = false;
+                                    }
+                                    slot.in_flight = false;
+                                }
+                            }
+                            if slot.in_flight {
+                                in_flight += 1;
+                            }
+                        }
+
+                        // Feed smooth 20 ms blocks whenever WinMM queue has headroom
+                        while in_flight < target_in_flight {
+                            mono_blk.clear();
+                            let avail = {
+                                if let Ok(mut q) = t_ring.lock() {
+                                    if !primed {
+                                        if q.len() >= prefill_samples {
+                                            primed = true;
+                                        }
+                                    }
+                                    if primed && q.len() >= block_samples {
+                                        for _ in 0..block_samples {
+                                            if let Some(s) = q.pop_front() {
+                                                mono_blk.push(s);
+                                            }
+                                        }
+                                        q.len()
+                                    } else {
+                                        if primed && q.is_empty() && in_flight <= 1 {
+                                            // Clickless fade-out to silence before re-priming
+                                            primed = false;
+                                            let fade_n = 64usize.min(block_samples);
+                                            for i in 0..block_samples {
+                                                let s = if i < fade_n && last_sample != 0 {
+                                                    let num = i32::from(last_sample) * ((fade_n - 1 - i) as i32);
+                                                    (num / (fade_n as i32)) as i16
+                                                } else {
+                                                    0
+                                                };
+                                                mono_blk.push(s);
+                                            }
+                                            t_lvl.store(0, Ordering::Release);
+                                        }
+                                        0
+                                    }
+                                } else {
+                                    0
+                                }
+                            };
+                            let _ = avail;
+                            if mono_blk.is_empty() {
+                                break;
+                            }
+                            if let Some(&ls) = mono_blk.last() {
+                                last_sample = ls;
+                            }
+                            let Some(slot) = slots.iter_mut().find(|s| !s.in_flight) else {
+                                break;
+                            };
+                            slot.buf.clear();
+                            slot.buf.reserve(mono_blk.len() * 4);
+                            for &s in &mono_blk {
+                                let b = s.to_le_bytes();
+                                slot.buf.push(b[0]);
+                                slot.buf.push(b[1]);
+                                slot.buf.push(b[0]);
+                                slot.buf.push(b[1]);
+                            }
+                            slot.hdr.lp_data = slot.buf.as_mut_ptr();
+                            slot.hdr.dw_buffer_length = slot.buf.len() as u32;
+                            slot.hdr.dw_flags = 0;
+                            if unsafe { waveOutPrepareHeader(hwo_ptr, &mut *slot.hdr, hdr_sz) } != 0 {
+                                break;
+                            }
+                            slot.prepared = true;
+                            if unsafe { waveOutWrite(hwo_ptr, &mut *slot.hdr, hdr_sz) } == 0 {
+                                slot.in_flight = true;
+                                in_flight += 1;
+                            } else {
+                                unsafe {
+                                    let _ = waveOutUnprepareHeader(hwo_ptr, &mut *slot.hdr, hdr_sz);
+                                }
+                                slot.prepared = false;
+                                break;
+                            }
+                        }
+
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+
+                    unsafe {
+                        let _ = waveOutReset(hwo_ptr);
+                    }
+                    for slot in &mut slots {
+                        if slot.prepared {
+                            unsafe {
+                                let _ = waveOutUnprepareHeader(hwo_ptr, &mut *slot.hdr, hdr_sz);
+                            }
+                            slot.prepared = false;
+                            slot.in_flight = false;
+                        }
+                    }
+                    unsafe {
+                        let _ = waveOutClose(hwo_ptr);
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn VB-Cable audio pacer thread: {e}"))?;
+
+            Ok(Self {
+                sample_rate: rate,
+                device_name,
+                ring,
+                stop_flag,
+                level_pct,
+                pacer_thread: Some(pacer_thread),
+            })
+        }
+
+        pub fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        pub fn device_name(&self) -> &str {
+            &self.device_name
+        }
+
+        pub fn level_pct(&self) -> u32 {
+            self.level_pct.load(Ordering::Acquire)
+        }
+
+        pub fn push_mono_i16(&mut self, mono_samples: &[i16]) {
+            if mono_samples.is_empty() {
+                return;
+            }
+            // Compute perceptual voice level meter (0..100)
+            let mut sum_sq: f64 = 0.0;
+            for &s in mono_samples {
+                let f = f64::from(s) / 32768.0;
+                sum_sq += f * f;
+            }
+            let rms = (sum_sq / (mono_samples.len() as f64)).sqrt();
+            let pct = ((rms * 320.0).clamp(0.0, 100.0)).round() as u32;
+            self.level_pct.store(pct, Ordering::Release);
+
+            // Max backlog 90 ms; trim back to 25 ms on Wi-Fi burst so meeting mic latency stays ultra-tight
+            let max_cap = ((self.sample_rate as usize) * 90) / 1000;
+            let trim_to = ((self.sample_rate as usize) * 25) / 1000;
+            if let Ok(mut q) = self.ring.lock() {
+                q.extend(mono_samples.iter().copied());
+                if q.len() > max_cap {
+                    let drop_n = q.len().saturating_sub(trim_to);
+                    q.drain(..drop_n);
+                }
+            }
+        }
+    }
+
+    impl Drop for VirtualCableAudioSink {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Some(h) = self.pacer_thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod waveout_native {
     use super::*;
+    pub fn find_virtual_cable_device() -> Option<(u32, String)> {
+        None
+    }
+    pub struct VirtualCableAudioSink;
+    impl VirtualCableAudioSink {
+        pub fn open_virtual_cable(_sample_rate: u32) -> Result<Self, String> {
+            Err("Virtual cable audio sink is supported on Windows only".to_string())
+        }
+        pub fn sample_rate(&self) -> u32 {
+            48000
+        }
+        pub fn device_name(&self) -> &str {
+            ""
+        }
+        pub fn level_pct(&self) -> u32 {
+            0
+        }
+        pub fn push_mono_i16(&mut self, _mono_samples: &[i16]) {}
+    }
     pub struct WaveOutPlayer {
         queue: AirPlayAudioJitterQueue,
     }
@@ -1686,6 +2124,7 @@ mod waveout_native {
 }
 
 use waveout_native::WaveOutPlayer;
+pub use waveout_native::{find_virtual_cable_device, VirtualCableAudioSink};
 
 // ============================================================================
 // Dual-Socket UDP AirPlay Audio Worker (`SETUP type=96` data + control)
@@ -1722,15 +2161,18 @@ fn publish_audio_playback_progress(
     }
 }
 
-/// Spawns the native AirPlay `type=96` UDP audio worker (`dataPort` RTP + `controlPort` RTCP Sync).
-/// Uses `timeBeginPeriod(1)`, `REORDER_DEPTH = 3`, CNG `AES-128-CBC`, offline multi-codec decoder,
-/// Smooth Drift Trimming, zipper-free per-sample Smooth Gain Ramp, and live zero-drop hot-reload.
+/// Spawns the native AirPlay `type=96` UDP audio worker (`dataPort` RTP + `controlPort` RTCP Sync/Resend).
+/// Uses `timeBeginPeriod(1)`, `REORDER_DEPTH = 4` + `26 ms` deadline + RTCP `0x80 0xD5` retransmit,
+/// CNG `AES-128-CBC` in-place decryption, offline multi-codec decoder, hysteresis click-free drift
+/// trimming, zipper-free per-sample Smooth Gain Ramp, and live zero-drop hot-reload.
 pub fn spawn_airplay_audio_worker(
-    aes_key: [u8; 16],
-    eiv: [u8; 16],
+    mut aes_key: [u8; 16],
+    mut eiv: [u8; 16],
     ct: u64,
     sample_rate: u32,
     spf: usize,
+    expected_peer_ip: Option<IpAddr>,
+    peer_ctrl_target: Option<SocketAddr>,
     flush_epoch: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<(u16, u16, JoinHandle<()>)> {
@@ -1740,6 +2182,9 @@ pub fn spawn_airplay_audio_worker(
     let ctrl_port = ctrl_sock.local_addr()?.port();
     let _ = disable_udp_connreset(&data_sock);
     let _ = disable_udp_connreset(&ctrl_sock);
+    // 2 MB kernel receive buffer + DSCP EF (WMM AC_VO) prevents Wi-Fi burst drops.
+    configure_low_latency_udp(&data_sock, 2 * 1024 * 1024, 512 * 1024, 0xB8);
+    configure_low_latency_udp(&ctrl_sock, 512 * 1024, 256 * 1024, 0xB8);
     let _ = data_sock.set_nonblocking(true);
     let _ = ctrl_sock.set_nonblocking(true);
 
@@ -1787,6 +2232,9 @@ pub fn spawn_airplay_audio_worker(
             let mut last_seq: Option<u16> = None;
             let mut seen_flush = flush_epoch.load(Ordering::SeqCst);
             let mut seen_dev_gen = AIRPLAY_AUDIO_DEVICE_GEN.load(Ordering::Acquire);
+            let mut was_routed_to_pc = is_airplay_audio_route_to_pc();
+            let pinned_ip = expected_peer_ip.map(normalize_udp_ip);
+            let mut resend_target = peer_ctrl_target;
 
             let mut buf = [0u8; 4096];
             let mut data_rx_count: u64 = 0;
@@ -1796,7 +2244,124 @@ pub fn spawn_airplay_audio_worker(
             let mut pending_played_acc: u64 = 0;
             let mut last_snapshot_sync = Instant::now();
 
+            let process_ordered_packet = |mut pkt: Vec<u8>,
+                                              last_seq: &mut Option<u16>,
+                                              decoder: &mut Option<AirPlayAudioDecoder>,
+                                              decoder_init_tried: &mut bool,
+                                              player: &mut Option<WaveOutPlayer>,
+                                              decoded_count: &mut u64,
+                                              decode_err_count: &mut u64,
+                                              pending_played_acc: &mut u64,
+                                              last_snapshot_sync: &mut Instant| {
+                if pkt.len() <= 12 {
+                    return;
+                }
+                let pseq = u16::from_be_bytes([pkt[2], pkt[3]]);
+                if last_seq.replace(pseq) == Some(pseq) {
+                    return;
+                }
+                if !is_airplay_audio_route_to_pc() {
+                    return;
+                }
+                let payload = &mut pkt[12..];
+                if let Some(ref c) = cbc {
+                    if c.decrypt_in_place(&eiv, payload).is_err() {
+                        *decode_err_count = decode_err_count.saturating_add(1);
+                        inc_trace_audio_decode_error();
+                        if let Ok(mut st) = audio_state().try_lock() {
+                            st.decode_errors = *decode_err_count;
+                        }
+                        return;
+                    }
+                }
+                if !*decoder_init_tried {
+                    *decoder_init_tried = true;
+                    match AirPlayAudioDecoder::open(effective_ct, effective_sr, spf) {
+                        Ok(d) => {
+                            record_airplay_trace(
+                                "audio_open",
+                                format!("codec={codec_name} ct={effective_ct} sr={effective_sr}"),
+                            );
+                            *decoder = Some(d);
+                        }
+                        Err(e) => {
+                            record_airplay_trace(
+                                "audio_open_err",
+                                format!("ct={effective_ct} err={e}"),
+                            );
+                        }
+                    }
+                }
+                let Some(ref mut dec) = decoder else {
+                    return;
+                };
+                match dec.decode_payload(payload) {
+                    Ok(pcm) if !pcm.is_empty() => {
+                        let pcm_len = pcm.len();
+                        *decoded_count = decoded_count.saturating_add(1);
+                        inc_trace_audio_decoded();
+                        let p = player
+                            .get_or_insert_with(|| WaveOutPlayer::open(AIRPLAY_AUDIO_RATE));
+                        let (played, dropped, buf_ms, t_ms) = p.push_samples(pcm);
+                        let due = *decoded_count <= 2
+                            || last_snapshot_sync.elapsed() >= Duration::from_millis(100);
+                        if due {
+                            *last_snapshot_sync = Instant::now();
+                        }
+                        publish_audio_playback_progress(
+                            played,
+                            dropped,
+                            buf_ms,
+                            t_ms,
+                            due,
+                            pending_played_acc,
+                            *decoded_count,
+                        );
+                        if matches!(*decoded_count, 1 | 50 | 500) {
+                            record_airplay_trace(
+                                "audio_decoded",
+                                format!(
+                                    "pkt=#{} codec={codec_name} samples={pcm_len}",
+                                    *decoded_count
+                                ),
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        *decode_err_count = decode_err_count.saturating_add(1);
+                        inc_trace_audio_decode_error();
+                        if let Ok(mut st) = audio_state().try_lock() {
+                            st.decode_errors = *decode_err_count;
+                        }
+                        if matches!(*decode_err_count, 1 | 20 | 200) {
+                            record_airplay_trace(
+                                "audio_decode_err",
+                                format!("errs={} codec={codec_name}", *decode_err_count),
+                            );
+                        }
+                    }
+                }
+            };
+
             while !stop.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                let route_to_pc = is_airplay_audio_route_to_pc();
+                if route_to_pc != was_routed_to_pc {
+                    was_routed_to_pc = route_to_pc;
+                    if !route_to_pc {
+                        // Drop WaveOutPlayer completely when routed away from PC so Windows
+                        // releases the audio endpoint cleanly (zero CPU / zero open audio handle).
+                        drop(player.take());
+                        reorder.clear();
+                        last_seq = None;
+                        AIRPLAY_AUDIO_BUFFER_MS.store(0, Ordering::Relaxed);
+                    } else {
+                        // Fresh resume to PC: clear stale reorder state so audio restarts immediately.
+                        reorder.clear();
+                        last_seq = None;
+                    }
+                }
                 // Live zero-disconnect Windows audio output device hot-swap
                 let cur_dev_gen = AIRPLAY_AUDIO_DEVICE_GEN.load(Ordering::Acquire);
                 if cur_dev_gen != seen_dev_gen {
@@ -1821,6 +2386,19 @@ pub fn spawn_airplay_audio_worker(
                     }
                     AIRPLAY_AUDIO_BUFFER_MS.store(0, Ordering::Relaxed);
                 }
+                for pkt in reorder.flush_expired(now) {
+                    process_ordered_packet(
+                        pkt,
+                        &mut last_seq,
+                        &mut decoder,
+                        &mut decoder_init_tried,
+                        &mut player,
+                        &mut decoded_count,
+                        &mut decode_err_count,
+                        &mut pending_played_acc,
+                        &mut last_snapshot_sync,
+                    );
+                }
                 if let Some(ref mut p) = player {
                     let (played, dropped, buf_ms, t_ms) = p.tick();
                     let due = last_snapshot_sync.elapsed() >= Duration::from_millis(100);
@@ -1840,8 +2418,14 @@ pub fn spawn_airplay_audio_worker(
 
                 let mut got_any = false;
                 loop {
-                    match data_sock.recv(&mut buf) {
-                        Ok(n) => {
+                    match data_sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            let src_ip = normalize_udp_ip(src.ip());
+                            if !is_private_lan_ip(src_ip)
+                                || pinned_ip.is_some_and(|exp| exp != src_ip)
+                            {
+                                continue;
+                            }
                             got_any = true;
                             data_rx_count = data_rx_count.saturating_add(1);
                             inc_trace_audio_data_rx();
@@ -1855,114 +2439,29 @@ pub fn spawn_airplay_audio_worker(
                                 continue;
                             }
                             let seq = u16::from_be_bytes([buf[2], buf[3]]);
-                            for pkt in reorder.push(seq, buf[..n].to_vec()) {
-                                let pseq = u16::from_be_bytes([pkt[2], pkt[3]]);
-                                if last_seq.replace(pseq) == Some(pseq) {
-                                    continue;
-                                }
-                                let mut payload = pkt[12..].to_vec();
-                                if let Some(ref c) = cbc {
-                                    if c.decrypt_in_place(&eiv, &mut payload).is_err() {
-                                        decode_err_count = decode_err_count.saturating_add(1);
-                                        inc_trace_audio_decode_error();
-                                        if let Ok(mut st) = audio_state().lock() {
-                                            st.decode_errors = decode_err_count;
-                                        }
-                                        continue;
-                                    }
-                                }
-                                if !decoder_init_tried {
-                                    decoder_init_tried = true;
-                                    match AirPlayAudioDecoder::open(effective_ct, effective_sr, spf) {
-                                        Ok(d) => {
-                                            record_airplay_trace(
-                                                "audio_open",
-                                                format!(
-                                                    "codec={codec_name} ct={effective_ct} sr={effective_sr}"
-                                                ),
-                                            );
-                                            decoder = Some(d);
-                                        }
-                                        Err(e) => {
-                                            record_airplay_trace(
-                                                "audio_open_err",
-                                                format!("ct={effective_ct} err={e}"),
-                                            );
-                                        }
-                                    }
-                                }
-                                let Some(ref mut dec) = decoder else {
-                                    continue;
-                                };
-                                match dec.decode_payload(&payload) {
-                                    Ok(pcm) if !pcm.is_empty() => {
-                                        let pcm_len = pcm.len();
-                                        decoded_count = decoded_count.saturating_add(1);
-                                        inc_trace_audio_decoded();
-                                        let p = player
-                                            .get_or_insert_with(|| WaveOutPlayer::open(AIRPLAY_AUDIO_RATE));
-                                        let (played, dropped, buf_ms, t_ms) = p.push_samples(pcm);
-                                        let due = decoded_count <= 2
-                                            || last_snapshot_sync.elapsed() >= Duration::from_millis(100);
-                                        if due {
-                                            last_snapshot_sync = Instant::now();
-                                        }
-                                        publish_audio_playback_progress(
-                                            played,
-                                            dropped,
-                                            buf_ms,
-                                            t_ms,
-                                            due,
-                                            &mut pending_played_acc,
-                                            decoded_count,
-                                        );
-                                        if matches!(decoded_count, 1 | 50 | 500) {
-                                            record_airplay_trace(
-                                                "audio_decoded",
-                                                format!(
-                                                    "pkt=#{decoded_count} codec={codec_name} samples={pcm_len}"
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(_) => {
-                                        decode_err_count = decode_err_count.saturating_add(1);
-                                        inc_trace_audio_decode_error();
-                                        if let Ok(mut st) = audio_state().lock() {
-                                            st.decode_errors = decode_err_count;
-                                        }
-                                        if matches!(decode_err_count, 1 | 20 | 200) {
-                                            record_airplay_trace(
-                                                "audio_decode_err",
-                                                format!("errs={decode_err_count} codec={codec_name}"),
-                                            );
-                                        }
-                                    }
-                                }
+                            let (ready, resend_req) = reorder.push(seq, buf[..n].to_vec(), Instant::now());
+                            if let (Some((miss_seq, miss_cnt)), Some(target)) = (resend_req, resend_target) {
+                                // Standard AirPlay RTCP Retransmit Request (`0x80 0xD5`, 8 bytes)
+                                let mut rq = [0u8; 8];
+                                rq[0] = 0x80;
+                                rq[1] = 0xD5;
+                                rq[2] = 0x00;
+                                rq[3] = 0x01;
+                                rq[4..6].copy_from_slice(&miss_seq.to_be_bytes());
+                                rq[6..8].copy_from_slice(&miss_cnt.to_be_bytes());
+                                let _ = ctrl_sock.send_to(&rq, target);
                             }
-                        }
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock
-                                || e.kind() == io::ErrorKind::Interrupted
-                                || e.kind() == io::ErrorKind::ConnectionReset =>
-                        {
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                loop {
-                    match ctrl_sock.recv(&mut buf) {
-                        Ok(n) => {
-                            got_any = true;
-                            ctrl_rx_count = ctrl_rx_count.saturating_add(1);
-                            inc_trace_audio_ctrl_rx();
-                            if matches!(ctrl_rx_count, 1 | 10 | 100) {
-                                let pt = if n >= 2 { buf[1] } else { 0 };
-                                record_airplay_trace(
-                                    "audio_ctrl_rx",
-                                    format!("pkt=#{ctrl_rx_count} pt=0x{pt:02X} len={n}"),
+                            for pkt in ready {
+                                process_ordered_packet(
+                                    pkt,
+                                    &mut last_seq,
+                                    &mut decoder,
+                                    &mut decoder_init_tried,
+                                    &mut player,
+                                    &mut decoded_count,
+                                    &mut decode_err_count,
+                                    &mut pending_played_acc,
+                                    &mut last_snapshot_sync,
                                 );
                             }
                         }
@@ -1976,11 +2475,66 @@ pub fn spawn_airplay_audio_worker(
                         Err(_) => break,
                     }
                 }
+                loop {
+                    match ctrl_sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            let src_ip = normalize_udp_ip(src.ip());
+                            if !is_private_lan_ip(src_ip)
+                                || pinned_ip.is_some_and(|exp| exp != src_ip)
+                            {
+                                continue;
+                            }
+                            got_any = true;
+                            if resend_target.is_none() && src.port() > 0 {
+                                resend_target = Some(src);
+                            }
+                            ctrl_rx_count = ctrl_rx_count.saturating_add(1);
+                            inc_trace_audio_ctrl_rx();
+                            let pt = if n >= 2 { buf[1] } else { 0 };
+                            if matches!(ctrl_rx_count, 1 | 10 | 100) {
+                                record_airplay_trace(
+                                    "audio_ctrl_rx",
+                                    format!("pkt=#{ctrl_rx_count} pt=0x{pt:02X} len={n}"),
+                                );
+                            }
+                            // AirPlay RTCP Retransmit Response (`0x80 0xD6` / `0x56`):
+                            // 4-byte RTCP header followed by the original 12-byte-header RTP audio packet.
+                            if (pt == 0xD6 || (pt & 0x7F) == 0x56) && n > 16 {
+                                let rtp = &buf[4..n];
+                                let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
+                                let (ready, _) = reorder.push(seq, rtp.to_vec(), Instant::now());
+                                for pkt in ready {
+                                    process_ordered_packet(
+                                        pkt,
+                                        &mut last_seq,
+                                        &mut decoder,
+                                        &mut decoder_init_tried,
+                                        &mut player,
+                                        &mut decoded_count,
+                                        &mut decode_err_count,
+                                        &mut pending_played_acc,
+                                        &mut last_snapshot_sync,
+                                    );
+                                }
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::Interrupted
+                                || e.kind() == io::ErrorKind::ConnectionReset =>
+                        {
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 if !got_any {
-                    let _ = wait_two_udps_readable(&data_sock, &ctrl_sock, 8);
+                    let _ = wait_two_udps_readable(&data_sock, &ctrl_sock, 6);
                 }
             }
             drop(player);
+            secure_zeroize(&mut aes_key);
+            secure_zeroize(&mut eiv);
             mark_airplay_audio_inactive();
             record_airplay_trace("audio_stop", format!("codec={codec_name} decoded={decoded_count}"));
         })?;

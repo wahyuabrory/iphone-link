@@ -1,4 +1,4 @@
-//! Tahap 263 — Zero-Copy In-Process `LiveVideoPipeline` orchestrator for `--native-ui`.
+//! Tahap 263 - Zero-Copy In-Process `LiveVideoPipeline` orchestrator for `--native-ui`.
 //! Bridges `mirror::register_native_video_sink` -> real COM `LiveMfVideoDecoder` (CoreDevice HEVC
 //! & AirPlay H.264) -> 6-slot `D3d11Nv12VramRing` -> real DXGI `FLIP_DISCARD` Child `HWND`
 //! (`LiveVideoHwnd`) with 0 HTTP `/mirror/live` overhead and 0 WebView2 processes.
@@ -100,7 +100,7 @@ pub enum AirplayWatchdogAction {
 /// Preserves healthy DPB whenever either `mfDecodedFrames` or `presented_frames` advances.
 /// Supports both legacy `observe()` (`90` pkts / `4500 ms` / `10000 ms`) and 2-tier non-destructive
 /// `observe_tiered()`: Soft Drain & Repaint (`90` pkts / `4500 ms`) vs Hard Rebuild (`>= 5`
-/// consecutive fatal decoder COM HRESULT errors ONLY — never kills a healthy MFT!).
+/// consecutive fatal decoder COM HRESULT errors ONLY - never kills a healthy MFT!).
 #[derive(Debug, Clone)]
 pub struct AirplayStallWatchdog {
     last_decoded: u64,
@@ -362,6 +362,8 @@ pub struct LiveVideoPipeline {
     autorotate_clock: Instant,
     last_resize_dims: Mutex<(u32, u32)>,
     vcam_enabled: Arc<AtomicBool>,
+    vcam_external_active: Arc<AtomicBool>,
+    vcam_preset: Arc<Mutex<String>>,
     vcam_host: Arc<Mutex<Option<iphone_link_video::vcam_host::VirtualCameraHost>>>,
     child_hwnd: isize,
     decode_thread: Option<JoinHandle<()>>,
@@ -475,26 +477,27 @@ fn sync_airplay_pipeline_trace(
     expected_w: &AtomicU32,
     expected_h: &AtomicU32,
 ) {
-    // Throttle flight-recorder trace sync to <= 20 Hz only while backlog > 0;
-    // ALWAYS flush immediately when the queue drains empty (qlen == 0), on first 8 frames,
-    // or when HRESULT changes so counters never lag behind real decoded counts.
+    // Throttle flight-recorder trace sync to <= 12.5 Hz (80 ms) during steady-state streaming
+    // (avoiding per-frame queue/ring/trace mutex locks & String formatting at 60 fps), while
+    // ALWAYS flushing immediately on the first 8 frames or whenever HRESULT changes.
+    static TRACE_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static LAST_SYNC_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_ERR_HR: AtomicI32 = AtomicI32::new(0);
-    let (qlen, _, queue_dropped, _, pushed_total) = queue.stats();
     let fed = trace_decoder_fed.load(Ordering::Relaxed);
     let cur_hr = last_hresult.load(Ordering::Relaxed);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = TRACE_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64;
     let prev_ms = LAST_SYNC_MS.load(Ordering::Relaxed);
     let hr_changed = cur_hr != 0 && cur_hr != LAST_ERR_HR.load(Ordering::Relaxed);
-    if qlen > 0 && fed > 8 && !hr_changed && now_ms.saturating_sub(prev_ms) < 50 {
+    if fed > 8 && !hr_changed && now_ms.saturating_sub(prev_ms) < 80 {
         return;
     }
     LAST_SYNC_MS.store(now_ms, Ordering::Relaxed);
     LAST_ERR_HR.store(cur_hr, Ordering::Relaxed);
 
+    let (_, _, queue_dropped, _, pushed_total) = queue.stats();
     let vram_published = ring
         .stats()
         .0
@@ -638,6 +641,8 @@ impl LiveVideoPipeline {
         let pipeline_epoch_start = Instant::now();
         let last_h264_pkt_ms = Arc::new(AtomicU64::new(0));
         let vcam_enabled = Arc::new(AtomicBool::new(false));
+        let vcam_external_active = Arc::new(AtomicBool::new(false));
+        let vcam_preset = Arc::new(Mutex::new("1080p30".to_string()));
         let vcam_host: Arc<Mutex<Option<iphone_link_video::vcam_host::VirtualCameraHost>>> =
             Arc::new(Mutex::new(None));
 
@@ -682,10 +687,12 @@ impl LiveVideoPipeline {
         let d_pkt_ms = last_h264_pkt_ms.clone();
         let d_clock_origin = pipeline_epoch_start;
         let d_vcam_host = vcam_host.clone();
+        let d_vcam_external = vcam_external_active.clone();
         let decode_thread = std::thread::Builder::new()
             .name("native-ui-decode".to_string())
             .spawn(move || {
-                // Keep decode thread at normal priority so UI WndProc and MMCSS Pro Audio never starve.
+                // Elevate decode worker above normal Windows background noise (still below MMCSS Pro Audio).
+                iphone_link_apple::wifi::boost_realtime_media_thread_priority(false);
                 let mut active_dec: Option<LiveMfVideoDecoder> = None;
                 let mut active_kind: Option<VideoCodecKind> = None;
                 let mut active_avcc: Option<Vec<u8>> = None;
@@ -761,13 +768,34 @@ impl LiveVideoPipeline {
                         airplay::set_trace_mft_reconfigs(0);
                     }
                     let Some(ev) = d_q.recv_timeout(Duration::from_millis(40)) else {
+                        // Flush throttled flight-recorder counters cleanly once the queue goes idle.
+                        sync_airplay_pipeline_trace(
+                            &d_q,
+                            &d_ring,
+                            &d_trace_fed,
+                            &d_trace_cnt,
+                            &d_vram_base,
+                            &d_sc,
+                            &d_nad,
+                            &d_stale_drop,
+                            &d_pres,
+                            &d_pres_calls,
+                            &d_pres_errs,
+                            &d_lhr,
+                            &d_mft_w,
+                            &d_mft_h,
+                            &d_exp_w,
+                            &d_exp_h,
+                        );
                         continue;
                     };
                     match ev {
                         NativeVideoEvent::Stopped => {
-                            if let Ok(mut vc) = d_vcam_host.lock() {
-                                if let Some(ref mut host) = *vc {
-                                    host.mark_idle();
+                            if !d_vcam_external.load(Ordering::Acquire) {
+                                if let Ok(mut vc) = d_vcam_host.lock() {
+                                    if let Some(ref mut host) = *vc {
+                                        host.mark_idle();
+                                    }
                                 }
                             }
                             if let Some(ref mut dec) = active_dec {
@@ -1610,11 +1638,13 @@ impl LiveVideoPipeline {
         let r_last_pkt_ms = last_h264_pkt_ms;
         let r_clock_origin = pipeline_epoch_start;
         let r_vcam_enabled = vcam_enabled.clone();
+        let r_vcam_external = vcam_external_active.clone();
         let r_vcam_host = vcam_host.clone();
         let render_thread = std::thread::Builder::new()
             .name("native-ui-render".to_string())
             .spawn(move || {
-                // Keep decode thread at normal priority so UI WndProc and MMCSS Pro Audio never starve.
+                // Elevate DXGI present worker above background OS tasks (still below MMCSS Pro Audio).
+                iphone_link_apple::wifi::boost_realtime_media_thread_priority(false);
                 let mut last_seq = 0u64;
                 let mut last_presented_seq = 0u64;
                 let mut seen_epoch = r_epoch.load(Ordering::Relaxed);
@@ -1835,15 +1865,22 @@ impl LiveVideoPipeline {
                                 probed_hevc_ar =
                                     v.update_autorotate_probe_if_due(&mut ar_grid, false);
                             }
-                            if is_vis && r_vcam_enabled.load(Ordering::Relaxed) {
-                                let due = r_vcam_host
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.as_ref().map(|h| h.should_publish_now()))
-                                    .unwrap_or(false);
-                                if due {
+                            if is_vis
+                                && r_vcam_enabled.load(Ordering::Relaxed)
+                                && !r_vcam_external.load(Ordering::Relaxed)
+                            {
+                                let due_dims = r_vcam_host.lock().ok().and_then(|g| {
+                                    g.as_ref().and_then(|h| {
+                                        if h.should_publish_now() {
+                                            Some(h.dimensions())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                                if let Some((cap_w, cap_h)) = due_dims {
                                     if let Some((rgba, rw, rh)) =
-                                        v.capture_latest_frame_rgba_thumbnail(1280, 720)
+                                        v.capture_latest_frame_rgba_thumbnail(cap_w, cap_h)
                                     {
                                         if let Ok(mut vc) = r_vcam_host.lock() {
                                             if let Some(ref mut host) = *vc {
@@ -1954,6 +1991,8 @@ impl LiveVideoPipeline {
             autorotate_clock: pipeline_epoch_start,
             last_resize_dims: Mutex::new((0, 0)),
             vcam_enabled,
+            vcam_external_active,
+            vcam_preset,
             vcam_host,
             child_hwnd,
             decode_thread,
@@ -2278,26 +2317,112 @@ impl LiveVideoPipeline {
         v.capture_latest_frame_rgba_thumbnail(max_w, max_h)
     }
 
-    /// Enables or disables the native Windows 11 Virtual Camera ("iPhone Link").
+    /// Updates the virtual camera output resolution & FPS preset (`720p30`, `1080p30`, `1080p60`, `2k60`).
+    /// Applies live to any running virtual camera without disconnecting Zoom/OBS/Meet.
+    pub fn set_virtual_camera_resolution_preset(&self, preset: &str) {
+        if let Ok(mut p) = self.vcam_preset.lock() {
+            *p = preset.to_string();
+        }
+        if let Ok(mut g) = self.vcam_host.lock() {
+            if let Some(ref mut host) = *g {
+                host.set_resolution_preset(preset);
+            }
+        }
+    }
+
+    fn ensure_vcam_host_started(&self) -> Result<(), String> {
+        let preset = self
+            .vcam_preset
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "1080p30".to_string());
+        let (w, h, fps) = iphone_link_video::vcam_host::parse_vcam_resolution_preset(&preset);
+        if let Ok(mut g) = self.vcam_host.lock() {
+            if g.is_none() {
+                let host = iphone_link_video::vcam_host::VirtualCameraHost::start_with_resolution(
+                    w, h, fps,
+                )?;
+                *g = Some(host);
+            } else if let Some(ref mut host) = *g {
+                host.set_resolution(w, h, fps);
+            }
+        }
+        Ok(())
+    }
+
+    /// Enables or disables mirror-fed Windows 11 Virtual Camera ("iPhone Link").
     /// Zero overhead when disabled.
     pub fn set_virtual_camera_enabled(&self, enabled: bool) -> Result<bool, String> {
         if enabled {
-            if self.vcam_enabled.load(Ordering::Acquire) {
-                return Ok(true);
-            }
-            let host = iphone_link_video::vcam_host::VirtualCameraHost::start()?;
-            if let Ok(mut g) = self.vcam_host.lock() {
-                *g = Some(host);
-            }
+            self.ensure_vcam_host_started()?;
             self.vcam_enabled.store(true, Ordering::Release);
             Ok(true)
         } else {
             self.vcam_enabled.store(false, Ordering::Release);
-            if let Ok(mut g) = self.vcam_host.lock() {
-                *g = None;
+            if !self.vcam_external_active.load(Ordering::Acquire) {
+                if let Ok(mut g) = self.vcam_host.lock() {
+                    *g = None;
+                }
             }
             Ok(false)
         }
+    }
+
+    /// Enables or disables external virtual camera input (Wireless Safari LAN Camera).
+    /// Shares the single Windows "iPhone Link" virtual camera cleanly without colliding with mirror frames.
+    pub fn set_external_virtual_camera_enabled(&self, enabled: bool) -> Result<bool, String> {
+        if enabled {
+            self.ensure_vcam_host_started()?;
+            self.vcam_external_active.store(true, Ordering::Release);
+            Ok(true)
+        } else {
+            self.vcam_external_active.store(false, Ordering::Release);
+            if !self.vcam_enabled.load(Ordering::Acquire) {
+                if let Ok(mut g) = self.vcam_host.lock() {
+                    *g = None;
+                }
+            } else if let Ok(mut g) = self.vcam_host.lock() {
+                if let Some(ref mut host) = *g {
+                    host.mark_idle();
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    /// Returns a `Send + Sync` RGB24 frame publisher closure for fallback external camera sources.
+    pub fn external_vcam_publisher(&self) -> Arc<dyn Fn(&[u8], u32, u32) + Send + Sync> {
+        let host = self.vcam_host.clone();
+        let ext = self.vcam_external_active.clone();
+        Arc::new(move |rgb: &[u8], w: u32, h: u32| {
+            if !ext.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut g) = host.lock() {
+                if let Some(ref mut vc) = *g {
+                    vc.publish_rgb_frame(rgb, w, h);
+                }
+            }
+        })
+    }
+
+    /// Returns a `Send + Sync` zero-conversion NV12 frame publisher closure for hardware-decoded
+    /// H.264 frames from Wireless Safari LAN Camera (`mirror_x` and 0/90/180/270 rotation handled on PC).
+    pub fn external_vcam_nv12_publisher(
+        &self,
+    ) -> Arc<dyn Fn(&[u8], u32, u32, bool, u16) + Send + Sync> {
+        let host = self.vcam_host.clone();
+        let ext = self.vcam_external_active.clone();
+        Arc::new(move |nv12: &[u8], w: u32, h: u32, mirror_x: bool, rot_deg: u16| {
+            if !ext.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut g) = host.lock() {
+                if let Some(ref mut vc) = *g {
+                    vc.publish_nv12_frame(nv12, w, h, mirror_x, rot_deg);
+                }
+            }
+        })
     }
 
     pub fn is_virtual_camera_enabled(&self) -> bool {
@@ -2367,6 +2492,7 @@ impl LiveVideoPipeline {
         }
         // Cleanly stop and unregister Windows 11 Virtual Camera before releasing D3D11/MF
         self.vcam_enabled.store(false, Ordering::Release);
+        self.vcam_external_active.store(false, Ordering::Release);
         if let Ok(mut g) = self.vcam_host.lock() {
             *g = None;
         }

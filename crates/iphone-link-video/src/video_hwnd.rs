@@ -1071,7 +1071,7 @@ impl D3d11VideoPresenter {
 }
 
 // ============================================================================
-// TAHAP 262 — PILAR 3: Real Win32 Child HWND + DXGI FLIP_DISCARD SwapChain +
+// TAHAP 262 - PILAR 3: Real Win32 Child HWND + DXGI FLIP_DISCARD SwapChain +
 // ID3D11VideoProcessor + < 5 ms GPU Staging Snapshot & 120x260 AutoRotate Probe
 // ============================================================================
 
@@ -3149,7 +3149,7 @@ impl LiveVideoHwnd {
         }
         self.width = nw;
         self.height = nh;
-        // Tahap 277 (Pilar 3): ResizeBuffers invalidates backbuffers to black — immediately
+        // Tahap 277 (Pilar 3): ResizeBuffers invalidates backbuffers to black - immediately
         // atomically repaint the cached NV12 frame with BT.709 color BEFORE any DComp Commit!
         if self.frames_presented > 0 && self.ring.latest_slot().is_some() {
             let saved_vsync = self.vsync_interval;

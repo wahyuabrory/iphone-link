@@ -1,19 +1,33 @@
 //! Legacy Apple TV 3 AirPlay Pair-Verify (`POST /pair-verify`):
 //! X25519 ECDH + Ed25519 signature + Windows CNG `Aes128Ctr`.
 
-use crate::rp_wifi_tls::{x25519, x25519_public};
+use crate::rp_wifi_tls::{ed25519_verify, x25519, x25519_public};
 use crate::win_cng::{fill_random, Aes128Ctr};
 
 use super::identity::AirPlayIdentity;
-use super::sha512_16;
+use super::{secure_zeroize, sha512_16};
 
 #[derive(Default, Debug)]
 pub struct PairVerify {
     ours_secret: Option<[u8; 32]>,
+    ours_pub: [u8; 32],
     theirs_x: [u8; 32],
     theirs_ed: [u8; 32],
     /// X25519 shared secret produced during Step 1.
     pub shared_secret: Option<[u8; 32]>,
+    /// True once Step 2 Ed25519 client signature is cryptographically verified.
+    pub verified: bool,
+}
+
+impl Drop for PairVerify {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.ours_secret {
+            secure_zeroize(s);
+        }
+        if let Some(ref mut ss) = self.shared_secret {
+            secure_zeroize(ss);
+        }
+    }
 }
 
 impl PairVerify {
@@ -23,11 +37,61 @@ impl PairVerify {
         Aes128Ctr::new(&key, &iv)
     }
 
+    /// Handles a `POST /pair-verify` request body (68 bytes for Step 1 or Step 2),
+    /// rejecting CSPRNG failures, low-order X25519 points, and invalid Step 2 Ed25519 signatures.
+    pub fn handle_checked(
+        &mut self,
+        id: &AirPlayIdentity,
+        body: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        if body.len() != 68 {
+            return Err("Invalid pair-verify payload length");
+        }
+        if body[0] == 1 {
+            let mut ephemeral = [0u8; 32];
+            if fill_random(&mut ephemeral).is_err() {
+                return Err("CSPRNG failure");
+            }
+            let out = self.handle_with_ephemeral(id, body, ephemeral);
+            secure_zeroize(&mut ephemeral);
+            if out.is_empty() {
+                return Err("Low-order X25519 peer key rejected");
+            }
+            return Ok(out);
+        }
+        if body[0] == 0 {
+            let Some(secret) = self.shared_secret else {
+                return Err("Pair-verify Step 2 before Step 1");
+            };
+            let Ok(mut ctr) = Self::cipher(&secret) else {
+                return Err("Pair-verify cipher init failed");
+            };
+            let mut skip = [0u8; 64];
+            let _ = ctr.apply_keystream(&mut skip);
+            let mut client_sig = [0u8; 64];
+            client_sig.copy_from_slice(&body[4..68]);
+            let _ = ctr.apply_keystream(&mut client_sig);
+
+            let mut msg = [0u8; 64];
+            msg[..32].copy_from_slice(&self.theirs_x);
+            msg[32..64].copy_from_slice(&self.ours_pub);
+            if !ed25519_verify(&self.theirs_ed, &msg, &client_sig) {
+                if let Some(ref mut ss) = self.shared_secret {
+                    secure_zeroize(ss);
+                }
+                self.shared_secret = None;
+                self.verified = false;
+                return Err("Pair-verify Ed25519 signature invalid");
+            }
+            self.verified = true;
+            return Ok(Vec::new());
+        }
+        Err("Unsupported pair-verify stage")
+    }
+
     /// Handles a `POST /pair-verify` request body (68 bytes for Step 1 or Step 2).
     pub fn handle(&mut self, id: &AirPlayIdentity, body: &[u8]) -> Vec<u8> {
-        let mut ephemeral = [0u8; 32];
-        let _ = fill_random(&mut ephemeral);
-        self.handle_with_ephemeral(id, body, ephemeral)
+        self.handle_checked(id, body).unwrap_or_default()
     }
 
     pub fn handle_with_ephemeral(
@@ -37,19 +101,26 @@ impl PairVerify {
         our_secret: [u8; 32],
     ) -> Vec<u8> {
         if body.len() == 68 && body[0] == 1 {
+            self.verified = false;
             self.theirs_x.copy_from_slice(&body[4..36]);
             self.theirs_ed.copy_from_slice(&body[36..68]);
             let ours_pub = x25519_public(&our_secret);
             let secret = x25519(&our_secret, &self.theirs_x);
+            // RFC 7748: reject low-order / all-zero X25519 shared secrets.
+            if secret.iter().all(|&b| b == 0) {
+                self.shared_secret = None;
+                return Vec::new();
+            }
 
-            let mut msg = Vec::with_capacity(64);
-            msg.extend_from_slice(&ours_pub);
-            msg.extend_from_slice(&self.theirs_x);
+            let mut msg = [0u8; 64];
+            msg[..32].copy_from_slice(&ours_pub);
+            msg[32..64].copy_from_slice(&self.theirs_x);
             let mut sig = id.sign(&msg);
             if let Ok(mut ctr) = Self::cipher(&secret) {
                 let _ = ctr.apply_keystream(&mut sig);
             }
             self.ours_secret = Some(our_secret);
+            self.ours_pub = ours_pub;
             self.shared_secret = Some(secret);
 
             let mut out = Vec::with_capacity(96);
@@ -65,6 +136,15 @@ impl PairVerify {
                     let mut client_sig = [0u8; 64];
                     client_sig.copy_from_slice(&body[4..68]);
                     let _ = ctr.apply_keystream(&mut client_sig);
+                    let mut msg = [0u8; 64];
+                    msg[..32].copy_from_slice(&self.theirs_x);
+                    msg[32..64].copy_from_slice(&self.ours_pub);
+                    if ed25519_verify(&self.theirs_ed, &msg, &client_sig) {
+                        self.verified = true;
+                    } else {
+                        self.shared_secret = None;
+                        self.verified = false;
+                    }
                 }
             }
         }

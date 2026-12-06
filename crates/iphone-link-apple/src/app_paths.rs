@@ -94,12 +94,39 @@ pub fn legacy_localappdata_v4_dir() -> Option<PathBuf> {
         })
 }
 
+/// Returns `true` when `dir` is a Cargo build output directory (`.../target/release`,
+/// `.../target/debug`, or `.../target/<triple>/(release|debug)`).
+/// Cargo build directories are ephemeral build artifacts, not portable user distributions,
+/// so binaries launched from `target/` share `%LOCALAPPDATA%\iPhoneLink\` with the installed app.
+pub fn is_cargo_target_dir(dir: &Path) -> bool {
+    let norm = normalized_cmp_str(dir);
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let n = parts.len();
+    if n >= 2
+        && parts[n - 2] == "target"
+        && matches!(parts[n - 1], "release" | "debug")
+    {
+        return true;
+    }
+    if n >= 3
+        && parts[n - 3] == "target"
+        && matches!(parts[n - 1], "release" | "debug")
+    {
+        return true;
+    }
+    false
+}
+
 /// Resolves the active writable data directory for a given executable directory:
-/// - If `exe_dir` is writable and NOT under `Program Files` -> returns `exe_dir` (Portable mode).
-/// - Otherwise returns `%LOCALAPPDATA%\iPhoneLink\` (Installed / read-only mode).
+/// - If `exe_dir` is writable, NOT under `Program Files`, and NOT a Cargo `target/(debug|release)`
+///   build folder -> returns `exe_dir` (Portable mode).
+/// - Otherwise returns `%LOCALAPPDATA%\iPhoneLink\` (Installed / Cargo build / read-only mode).
 pub fn resolve_app_data_dir_for_exe_dir(exe_dir: &Path) -> PathBuf {
     let clean_exe = normalize_dir_path(exe_dir);
-    if !is_path_under_program_files(&clean_exe) && is_dir_writable(&clean_exe) {
+    if !is_path_under_program_files(&clean_exe)
+        && !is_cargo_target_dir(&clean_exe)
+        && is_dir_writable(&clean_exe)
+    {
         return clean_exe;
     }
     if let Some(unified) = unified_localappdata_dir() {
@@ -141,13 +168,16 @@ pub fn migrate_legacy_file_if_needed(target: &Path, legacy: &Path) -> bool {
     fs::copy(legacy, target).is_ok()
 }
 
-/// Returns `"ProgramFiles"` when running from a read-only/installed folder, else `"Portable"`.
+/// Returns `"ProgramFiles"` when running from a read-only/installed folder,
+/// `"LocalAppData"` when running from a Cargo `target/` build directory, else `"Portable"`.
 pub fn install_mode_label() -> &'static str {
     static CACHED_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     *CACHED_MODE.get_or_init(|| {
         let exe_dir = current_exe_dir_clean();
         if is_path_under_program_files(&exe_dir) || !is_dir_writable(&exe_dir) {
             "ProgramFiles"
+        } else if is_cargo_target_dir(&exe_dir) {
+            "LocalAppData"
         } else {
             "Portable"
         }

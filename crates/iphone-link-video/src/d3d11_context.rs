@@ -1095,7 +1095,7 @@ impl SharedFrameRing {
 }
 
 // ============================================================================
-// TAHAP 262 — PILAR 1: RAII ComPtr, Persistent LiveD3d11Gpu, & 6-Slot VRAM Ring
+// TAHAP 262 - PILAR 1: RAII ComPtr, Persistent LiveD3d11Gpu, & 6-Slot VRAM Ring
 // ============================================================================
 
 /// Win32 `RECT` compatible with D3D11 VideoProcessor & `SetWindowRgn`.
@@ -1803,7 +1803,7 @@ impl LiveD3d11Gpu {
         desc
     }
 
-    /// `ID3D11DeviceContext::CopySubresourceRegion` (`vtable[46]`) — zero GPU→CPU copy!
+    /// `ID3D11DeviceContext::CopySubresourceRegion` (`vtable[46]`) - zero GPU→CPU copy!
     pub fn copy_subresource_region(
         &self,
         dst: &ComPtr,

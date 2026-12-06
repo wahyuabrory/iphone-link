@@ -157,7 +157,7 @@ pub fn char_usage(ch: char) -> Option<(u8, bool)> {
 }
 
 /// Map normalized PC touch coordinates `(nx, ny)` in `0.0..=1.0` to iOS physical digitizer `(0..=65535)`
-/// accounting for display rotation (`0°`, `90°`, `180°`, `270°` — matching `mf_decoder::inverse_touch_transform`).
+/// accounting for display rotation (`0°`, `90°`, `180°`, `270°` - matching `mf_decoder::inverse_touch_transform`).
 pub fn map_normalized_touch_to_ios(nx: f64, ny: f64, rotation_deg: u32) -> (u16, u16) {
     let x = nx.clamp(0.0, 1.0);
     let y = ny.clamp(0.0, 1.0);
@@ -1537,7 +1537,7 @@ pub fn wake_and_unlock_iphone(passcode: &str) -> WakeUnlockResult {
 
     let mut dispatched = false;
     if is_physical_hid_active() {
-        // 1. Wake screen cleanly via Consumer Home (0x0C, 0x0040) — NO center screen tap
+        // 1. Wake screen cleanly via Consumer Home (0x0C, 0x0040) - NO center screen tap
         //    so notifications / Live Activities on the Lock Screen are never tapped or scrolled.
         let btn_ok = enqueue_physical_hid_command(PhysicalHidCommand::ButtonPress {
             page,
@@ -1615,7 +1615,7 @@ pub fn wake_and_unlock_iphone(passcode: &str) -> WakeUnlockResult {
     }
 }
 
-/// Safe `>=50s` Idle Keep-Awake Micro-Pulse (`[0xE0]` Left Ctrl press/release) — fires ONLY when:
+/// Safe `>=50s` Idle Keep-Awake Micro-Pulse (`[0xE0]` Left Ctrl press/release) - fires ONLY when:
 /// - `stealth_dim_active == true`
 /// - `device_intentionally_locked == false`
 /// - `is_touch_dragging == false`

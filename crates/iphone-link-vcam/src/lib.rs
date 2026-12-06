@@ -20,13 +20,17 @@ use std::time::{Duration, Instant};
 
 pub const VCAM_WIDTH: u32 = 1280;
 pub const VCAM_HEIGHT: u32 = 720;
+pub const VCAM_MAX_WIDTH: u32 = 1920;
+pub const VCAM_MAX_HEIGHT: u32 = 1080;
 pub const VCAM_FPS_NUM: u32 = 30;
 pub const VCAM_FPS_DEN: u32 = 1;
 pub const VCAM_NV12_SIZE: u32 = VCAM_WIDTH * VCAM_HEIGHT * 3 / 2; // 1_382_400
+pub const VCAM_MAX_NV12_SIZE: u32 = VCAM_MAX_WIDTH * VCAM_MAX_HEIGHT * 3 / 2; // 3_110_400
 pub const VCAM_HEADER_SIZE: usize = 64;
-pub const VCAM_SHM_TOTAL_SIZE: usize = VCAM_HEADER_SIZE + (VCAM_NV12_SIZE as usize);
+pub const VCAM_SHM_MIN_TOTAL_SIZE: usize = VCAM_HEADER_SIZE + (VCAM_NV12_SIZE as usize);
+pub const VCAM_SHM_TOTAL_SIZE: usize = VCAM_HEADER_SIZE + (VCAM_MAX_NV12_SIZE as usize);
 pub const VCAM_MAGIC: u32 = 0x4950_5643; // "IPVC"
-pub const VCAM_VERSION: u32 = 1;
+pub const VCAM_VERSION: u32 = 2;
 pub const VCAM_FRAME_FILE: &str = r"C:\Users\Public\iPhoneLink\vcam_frame.bin";
 pub const VCAM_CLSID_STR: &str = "{7E9E6A42-5D31-4B8F-9A2E-6F1C8B4D9201}";
 
@@ -354,7 +358,13 @@ unsafe fn com_release(obj: *mut c_void) -> u32 {
     f(obj)
 }
 
-// IMFAttributes helpers (slots 21=SetUINT32, 22=SetUINT64, 24=SetGUID, 25=SetString, 27=SetUnknown)
+// IMFAttributes helpers (8=GetUINT64, 21=SetUINT32, 22=SetUINT64, 24=SetGUID, 25=SetString, 27=SetUnknown)
+unsafe fn attr_get_u64(obj: *mut c_void, key: &Guid, out: *mut u64) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u64) -> i32 =
+        std::mem::transmute(*com_vtable(obj).add(8));
+    f(obj, key, out)
+}
+
 unsafe fn attr_set_u32(obj: *mut c_void, key: &Guid, val: u32) -> i32 {
     let f: unsafe extern "system" fn(*mut c_void, *const Guid, u32) -> i32 =
         std::mem::transmute(*com_vtable(obj).add(21));
@@ -461,11 +471,17 @@ unsafe fn sd_get_mt_handler(sd: *mut c_void, out: *mut *mut c_void) -> i32 {
     f(sd, out)
 }
 
-// IMFMediaTypeHandler helper (6=SetCurrentMediaType)
+// IMFMediaTypeHandler helpers (6=SetCurrentMediaType, 7=GetCurrentMediaType)
 unsafe fn mth_set_current_mt(mth: *mut c_void, mt: *mut c_void) -> i32 {
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
         std::mem::transmute(*com_vtable(mth).add(6));
     f(mth, mt)
+}
+
+unsafe fn mth_get_current_mt(mth: *mut c_void, out: *mut *mut c_void) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*com_vtable(mth).add(7));
+    f(mth, out)
 }
 
 // IMFSample helpers (36=SetSampleTime, 38=SetSampleDuration, 42=AddBuffer)
@@ -519,18 +535,21 @@ unsafe fn buf_set_cur_len(b: *mut c_void, len: u32) -> i32 {
 struct VCamShmHeader {
     magic: u32,
     version: u32,
-    width: u32,
-    height: u32,
+    width: AtomicU32,
+    height: AtomicU32,
     seq: AtomicU64,
     timestamp_100ns: AtomicU64,
     live_active: AtomicU32,
-    reserved: [u32; 9],
+    fps: AtomicU32,
+    reserved: [u32; 8],
 }
 
 struct ShmReader {
     file: *mut c_void,
     mapping: *mut c_void,
     view: *const u8,
+    mapped_bytes: usize,
+    scratch: Vec<u8>,
 }
 
 unsafe impl Send for ShmReader {}
@@ -552,16 +571,17 @@ impl ShmReader {
                 return None;
             }
             let mut fsize = 0i64;
-            if GetFileSizeEx(file, &mut fsize) == 0 || (fsize as usize) < VCAM_SHM_TOTAL_SIZE {
+            if GetFileSizeEx(file, &mut fsize) == 0 || (fsize as usize) < VCAM_SHM_MIN_TOTAL_SIZE {
                 CloseHandle(file);
                 return None;
             }
+            let map_bytes = (fsize as usize).min(VCAM_SHM_TOTAL_SIZE);
             let mapping = CreateFileMappingW(file, null_mut(), PAGE_READONLY, 0, 0, null());
             if mapping.is_null() {
                 CloseHandle(file);
                 return None;
             }
-            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, VCAM_SHM_TOTAL_SIZE) as *const u8;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, map_bytes) as *const u8;
             if view.is_null() {
                 CloseHandle(mapping);
                 CloseHandle(file);
@@ -571,21 +591,43 @@ impl ShmReader {
                 file,
                 mapping,
                 view,
+                mapped_bytes: map_bytes,
+                scratch: vec![0u8; VCAM_MAX_NV12_SIZE as usize],
             })
         }
     }
 
-    fn read_nv12_into(&self, dst: &mut [u8]) -> bool {
-        if dst.len() < VCAM_NV12_SIZE as usize {
+    fn preferred_format(&self) -> (u32, u32, u32) {
+        unsafe {
+            let hdr = &*(self.view as *const VCamShmHeader);
+            if hdr.magic != VCAM_MAGIC || !(hdr.version == 1 || hdr.version == VCAM_VERSION) {
+                return (VCAM_WIDTH, VCAM_HEIGHT, VCAM_FPS_NUM);
+            }
+            let w = hdr.width.load(Ordering::Acquire);
+            let h = hdr.height.load(Ordering::Acquire);
+            let fps = if hdr.version >= 2 {
+                hdr.fps.load(Ordering::Acquire)
+            } else {
+                30
+            };
+            let (out_w, out_h) = if w >= 1920 && h >= 1080 {
+                (1920, 1080)
+            } else {
+                (1280, 720)
+            };
+            let out_fps = if fps >= 50 { 60 } else { 30 };
+            (out_w, out_h, out_fps)
+        }
+    }
+
+    fn read_nv12_into(&mut self, dst: &mut [u8], out_w: u32, out_h: u32) -> bool {
+        let out_size = (out_w as usize) * (out_h as usize) * 3 / 2;
+        if dst.len() < out_size || out_w == 0 || out_h == 0 {
             return false;
         }
         unsafe {
             let hdr = &*(self.view as *const VCamShmHeader);
-            if hdr.magic != VCAM_MAGIC
-                || hdr.version != VCAM_VERSION
-                || hdr.width != VCAM_WIDTH
-                || hdr.height != VCAM_HEIGHT
-            {
+            if hdr.magic != VCAM_MAGIC || !(hdr.version == 1 || hdr.version == VCAM_VERSION) {
                 return false;
             }
             if hdr.live_active.load(Ordering::Acquire) == 0 {
@@ -598,14 +640,63 @@ impl ShmReader {
                     std::hint::spin_loop();
                     continue;
                 }
-                std::ptr::copy_nonoverlapping(payload, dst.as_mut_ptr(), VCAM_NV12_SIZE as usize);
+                let src_w = hdr.width.load(Ordering::Acquire);
+                let src_h = hdr.height.load(Ordering::Acquire);
+                if !(matches!((src_w, src_h), (1280, 720) | (1920, 1080))) {
+                    return false;
+                }
+                let src_size = (src_w as usize) * (src_h as usize) * 3 / 2;
+                if VCAM_HEADER_SIZE + src_size > self.mapped_bytes {
+                    return false;
+                }
+                if src_w == out_w && src_h == out_h {
+                    std::ptr::copy_nonoverlapping(payload, dst.as_mut_ptr(), out_size);
+                } else {
+                    std::ptr::copy_nonoverlapping(payload, self.scratch.as_mut_ptr(), src_size);
+                }
                 std::sync::atomic::fence(Ordering::Acquire);
                 let s2 = hdr.seq.load(Ordering::Acquire);
                 if s1 == s2 {
+                    if src_w != out_w || src_h != out_h {
+                        scale_nv12(&self.scratch[..src_size], src_w, src_h, &mut dst[..out_size], out_w, out_h);
+                    }
                     return true;
                 }
             }
             false
+        }
+    }
+}
+
+/// Fast nearest-neighbor NV12 Y+UV scaler so changing 720p <-> 1080p in iPhone Link Settings
+/// works smoothly even while Zoom/OBS/Meet holds an open Media Foundation stream format.
+fn scale_nv12(src: &[u8], sw_u: u32, sh_u: u32, dst: &mut [u8], dw_u: u32, dh_u: u32) {
+    let (sw, sh, dw, dh) = (sw_u as usize, sh_u as usize, dw_u as usize, dh_u as usize);
+    let src_y = sw * sh;
+    let dst_y = dw * dh;
+    let (s_y, s_uv) = src.split_at(src_y);
+    let (d_y, d_uv) = dst.split_at_mut(dst_y);
+
+    let mut x_map = [0usize; VCAM_MAX_WIDTH as usize];
+    for x in 0..dw {
+        x_map[x] = (x * sw) / dw;
+    }
+    for y in 0..dh {
+        let sy = ((y * sh) / dh) * sw;
+        let dy = y * dw;
+        for x in 0..dw {
+            d_y[dy + x] = s_y[sy + x_map[x]];
+        }
+    }
+
+    let (sw_uv, sh_uv, dw_uv, dh_uv) = (sw / 2, sh / 2, dw / 2, dh / 2);
+    for y in 0..dh_uv {
+        let sy = ((y * sh_uv) / dh_uv) * sw;
+        let dy = y * dw;
+        for x in 0..dw_uv {
+            let sx = ((x * sw_uv) / dw_uv) * 2;
+            d_uv[dy + x * 2] = s_uv[sy + sx];
+            d_uv[dy + x * 2 + 1] = s_uv[sy + sx + 1];
         }
     }
 }
@@ -626,17 +717,19 @@ impl Drop for ShmReader {
     }
 }
 
-fn fill_idle_nv12_frame(dst: &mut [u8]) {
-    let y_len = (VCAM_WIDTH * VCAM_HEIGHT) as usize;
+fn fill_idle_nv12_frame(dst: &mut [u8], width: u32, height: u32) {
+    let w = width as usize;
+    let h = height as usize;
+    let y_len = w * h;
     let uv_len = y_len / 2;
-    if dst.len() < y_len + uv_len {
+    if dst.len() < y_len + uv_len || h == 0 {
         return;
     }
     // Subtle dark Apple slate gradient (Y=20..30, neutral chroma UV=128)
-    for row in 0..(VCAM_HEIGHT as usize) {
-        let y_val = 20u8.saturating_add(((row * 10) / (VCAM_HEIGHT as usize)) as u8);
-        let start = row * (VCAM_WIDTH as usize);
-        dst[start..start + (VCAM_WIDTH as usize)].fill(y_val);
+    for row in 0..h {
+        let y_val = 20u8.saturating_add(((row * 10) / h) as u8);
+        let start = row * w;
+        dst[start..start + w].fill(y_val);
     }
     dst[y_len..y_len + uv_len].fill(128);
 }
@@ -649,29 +742,65 @@ static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static LIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 
 // ============================================================================
-// Helper: Build 1280x720 NV12 MediaType + StreamDescriptor + PresentationDescriptor
+// Helper: Build NV12 MediaType (720p / 1080p, 30 / 60 fps)
 // ============================================================================
 
-unsafe fn create_nv12_media_type(m: &MfFns) -> Result<*mut c_void, i32> {
+unsafe fn create_nv12_media_type_ex(m: &MfFns, width: u32, height: u32, fps: u32) -> Result<*mut c_void, i32> {
     let mut mt: *mut c_void = null_mut();
     let hr = (m.create_media_type)(&mut mt);
     if hr < 0 {
         return Err(hr);
     }
-    let frame_size = ((VCAM_WIDTH as u64) << 32) | (VCAM_HEIGHT as u64);
-    let frame_rate = ((VCAM_FPS_NUM as u64) << 32) | (VCAM_FPS_DEN as u64);
+    let frame_size = ((width as u64) << 32) | (height as u64);
+    let frame_rate = ((fps as u64) << 32) | (VCAM_FPS_DEN as u64);
     let par = (1u64 << 32) | 1u64;
+    let sample_size = width * height * 3 / 2;
     let _ = attr_set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
     let _ = attr_set_guid(mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12);
     let _ = attr_set_u64(mt, &MF_MT_FRAME_SIZE, frame_size);
     let _ = attr_set_u64(mt, &MF_MT_FRAME_RATE, frame_rate);
     let _ = attr_set_u64(mt, &MF_MT_PIXEL_ASPECT_RATIO, par);
     let _ = attr_set_u32(mt, &MF_MT_INTERLACE_MODE, 2); // Progressive
-    let _ = attr_set_u32(mt, &MF_MT_DEFAULT_STRIDE, VCAM_WIDTH);
+    let _ = attr_set_u32(mt, &MF_MT_DEFAULT_STRIDE, width);
     let _ = attr_set_u32(mt, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
     let _ = attr_set_u32(mt, &MF_MT_FIXED_SIZE_SAMPLES, 1);
-    let _ = attr_set_u32(mt, &MF_MT_SAMPLE_SIZE, VCAM_NV12_SIZE);
+    let _ = attr_set_u32(mt, &MF_MT_SAMPLE_SIZE, sample_size);
     Ok(mt)
+}
+
+unsafe fn query_active_stream_format(sd: *mut c_void) -> (u32, u32, u32) {
+    let mut mth: *mut c_void = null_mut();
+    if sd.is_null() || sd_get_mt_handler(sd, &mut mth) < 0 || mth.is_null() {
+        return (VCAM_WIDTH, VCAM_HEIGHT, VCAM_FPS_NUM);
+    }
+    let mut mt: *mut c_void = null_mut();
+    let res = if mth_get_current_mt(mth, &mut mt) >= 0 && !mt.is_null() {
+        let mut sz = 0u64;
+        let mut fr = 0u64;
+        let (w, h) = if attr_get_u64(mt, &MF_MT_FRAME_SIZE, &mut sz) >= 0 {
+            let w = (sz >> 32) as u32;
+            let h = (sz & 0xFFFF_FFFF) as u32;
+            if matches!((w, h), (1280, 720) | (1920, 1080)) {
+                (w, h)
+            } else {
+                (VCAM_WIDTH, VCAM_HEIGHT)
+            }
+        } else {
+            (VCAM_WIDTH, VCAM_HEIGHT)
+        };
+        let fps = if attr_get_u64(mt, &MF_MT_FRAME_RATE, &mut fr) >= 0 {
+            let num = (fr >> 32) as u32;
+            if num >= 50 { 60 } else { 30 }
+        } else {
+            30
+        };
+        com_release(mt);
+        (w, h, fps)
+    } else {
+        (VCAM_WIDTH, VCAM_HEIGHT, VCAM_FPS_NUM)
+    };
+    com_release(mth);
+    res
 }
 
 // ============================================================================
@@ -957,6 +1086,11 @@ unsafe extern "system" fn stream_request_sample(this: *mut c_void, token: *mut c
     if st.state.load(Ordering::Acquire) == MF_STREAM_STATE_STOPPED {
         return MF_E_INVALIDREQUEST;
     }
+    let (out_w, out_h, out_fps) = query_active_stream_format(st.stream_desc);
+    let out_nv12_size = out_w * out_h * 3 / 2;
+    let frame_interval_us = if out_fps >= 50 { 16_667 } else { 33_333 };
+    let sample_duration_100ns = if out_fps >= 50 { 166_667 } else { 333_333 };
+
     let mut sleep_dur: Option<Duration> = None;
     {
         let Ok(g) = st.inner.lock() else { return E_FAIL; };
@@ -965,7 +1099,7 @@ unsafe extern "system" fn stream_request_sample(this: *mut c_void, token: *mut c
         }
         let now = Instant::now();
         if let Some(prev) = g.last_frame_at {
-            let target = Duration::from_micros(33_333);
+            let target = Duration::from_micros(frame_interval_us);
             let el = now.saturating_duration_since(prev);
             if el < target {
                 sleep_dur = Some(target - el);
@@ -982,7 +1116,7 @@ unsafe extern "system" fn stream_request_sample(this: *mut c_void, token: *mut c
         return hr;
     }
     let mut buffer: *mut c_void = null_mut();
-    let hr = (m.create_memory_buffer)(VCAM_NV12_SIZE, &mut buffer);
+    let hr = (m.create_memory_buffer)(out_nv12_size, &mut buffer);
     if hr < 0 {
         com_release(sample);
         return hr;
@@ -991,13 +1125,13 @@ unsafe extern "system" fn stream_request_sample(this: *mut c_void, token: *mut c
     let mut max_len = 0u32;
     let mut cur_len = 0u32;
     let hr = buf_lock(buffer, &mut dst_ptr, &mut max_len, &mut cur_len);
-    if hr < 0 || dst_ptr.is_null() || max_len < VCAM_NV12_SIZE {
+    if hr < 0 || dst_ptr.is_null() || max_len < out_nv12_size {
         com_release(buffer);
         com_release(sample);
         return if hr < 0 { hr } else { E_OUTOFMEMORY };
     }
 
-    let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, VCAM_NV12_SIZE as usize);
+    let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, out_nv12_size as usize);
     let got_live = if let Ok(mut g) = st.inner.lock() {
         if g.shutdown {
             let _ = buf_unlock(buffer);
@@ -1012,17 +1146,17 @@ unsafe extern "system" fn stream_request_sample(this: *mut c_void, token: *mut c
             g.last_shm_probe = Some(Instant::now());
             g.shm = ShmReader::open();
         }
-        let ok = g.shm.as_ref().is_some_and(|r| r.read_nv12_into(dst_slice));
+        let ok = g.shm.as_mut().is_some_and(|r| r.read_nv12_into(dst_slice, out_w, out_h));
         g.last_frame_at = Some(Instant::now());
         ok
     } else {
         false
     };
     if !got_live {
-        fill_idle_nv12_frame(dst_slice);
+        fill_idle_nv12_frame(dst_slice, out_w, out_h);
     }
     let _ = buf_unlock(buffer);
-    let _ = buf_set_cur_len(buffer, VCAM_NV12_SIZE);
+    let _ = buf_set_cur_len(buffer, out_nv12_size);
     let _ = sample_add_buffer(sample, buffer);
     com_release(buffer);
 
@@ -1031,7 +1165,7 @@ unsafe extern "system" fn stream_request_sample(this: *mut c_void, token: *mut c
     let ts = if sys_t > prev_t { sys_t } else { prev_t + 10_000 };
     st.last_sample_ts.store(ts, Ordering::Relaxed);
     let _ = sample_set_time(sample, ts);
-    let _ = sample_set_duration(sample, 333_333);
+    let _ = sample_set_duration(sample, sample_duration_100ns);
     if !token.is_null() {
         let _ = attr_set_unknown(sample, &MF_SAMPLE_EXTENSION_TOKEN, token);
     }
@@ -1204,19 +1338,45 @@ impl VCamMediaSource {
         let _ = attr_set_u32(strm_attrs, &MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, 1);
         let _ = attr_set_u32(strm_attrs, &MF_DEVICESTREAM_MAX_FRAME_BUFFERS, 3);
 
-        let mt = match create_nv12_media_type(m) {
-            Ok(p) => p,
-            Err(e) => {
-                com_release(strm_attrs);
-                com_release(src_attrs);
-                com_release(eq);
-                return Err(e);
+        // Advertise 4 NV12 modes (1080p30, 720p30, 1080p60, 720p60) ordered with the user's
+        // current iPhone Link setting first so apps pick the chosen webcam resolution by default.
+        let pref = ShmReader::open()
+            .map(|r| r.preferred_format())
+            .unwrap_or((1920, 1080, 30));
+        let mut formats = [
+            pref,
+            (1920, 1080, 30),
+            (1280, 720, 30),
+            (1920, 1080, 60),
+            (1280, 720, 60),
+        ];
+        let mut unique: Vec<(u32, u32, u32)> = Vec::with_capacity(4);
+        for f in formats.iter_mut() {
+            if !unique.contains(f) {
+                unique.push(*f);
             }
-        };
+        }
+        let mut mts: Vec<*mut c_void> = Vec::with_capacity(unique.len());
+        for (w, h, fps) in unique {
+            match create_nv12_media_type_ex(m, w, h, fps) {
+                Ok(p) => mts.push(p),
+                Err(e) => {
+                    for prev in mts {
+                        com_release(prev);
+                    }
+                    com_release(strm_attrs);
+                    com_release(src_attrs);
+                    com_release(eq);
+                    return Err(e);
+                }
+            }
+        }
         let mut sd: *mut c_void = null_mut();
-        let hr = (m.create_stream_descriptor)(0, 1, &mt, &mut sd);
+        let hr = (m.create_stream_descriptor)(0, mts.len() as u32, mts.as_ptr(), &mut sd);
         if hr < 0 {
-            com_release(mt);
+            for p in mts {
+                com_release(p);
+            }
             com_release(strm_attrs);
             com_release(src_attrs);
             com_release(eq);
@@ -1229,10 +1389,12 @@ impl VCamMediaSource {
         let _ = attr_set_u32(sd, &MF_DEVICESTREAM_MAX_FRAME_BUFFERS, 3);
         let mut mth: *mut c_void = null_mut();
         if sd_get_mt_handler(sd, &mut mth) >= 0 && !mth.is_null() {
-            let _ = mth_set_current_mt(mth, mt);
+            let _ = mth_set_current_mt(mth, mts[0]);
             com_release(mth);
         }
-        com_release(mt);
+        for p in mts {
+            com_release(p);
+        }
 
         let mut pd: *mut c_void = null_mut();
         let hr = (m.create_presentation_descriptor)(1, &sd, &mut pd);

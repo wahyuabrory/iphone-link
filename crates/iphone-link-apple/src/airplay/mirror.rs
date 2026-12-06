@@ -9,7 +9,7 @@
 //! - `kind == 2 | 5`: heartbeat / streaming report (ignored cleanly without advancing keystream)
 
 use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -21,7 +21,17 @@ use crate::wifi::configure_low_latency_std_tcp;
 use crate::win_cng::Aes128Ctr;
 
 use super::info::DISPLAY_SIZE;
-use super::{record_airplay_trace, wait_tcp_readable, AirPlaySink, AirPlayState};
+use super::{
+    is_private_lan_ip, record_airplay_trace, secure_zeroize, wait_tcp_readable, AirPlaySink,
+    AirPlayState,
+};
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
 
 const MAX_MIRROR_PACKET_BYTES: usize = 32 * 1024 * 1024;
 
@@ -43,6 +53,13 @@ pub struct MirrorDecryptor {
     pub ctr_resync_count: u64,
     pub ctr_decrypt_rejects: u64,
     pub ctr_keystream_bytes: u64,
+}
+
+impl Drop for MirrorDecryptor {
+    fn drop(&mut self) {
+        secure_zeroize(&mut self.key);
+        secure_zeroize(&mut self.iv);
+    }
 }
 
 impl MirrorDecryptor {
@@ -632,14 +649,14 @@ impl BufferedNonBlockingTcp {
     fn new(stream: TcpStream) -> Self {
         Self {
             stream,
-            buf: vec![0u8; 65536],
+            buf: vec![0u8; 262_144],
             pos: 0,
             filled: 0,
         }
     }
 
-    /// Reads exactly `dst.len()` bytes using a 64 KB userspace buffer to halve kernel `recv()`
-    /// syscalls across 128-byte AirPlay headers and H.264 AVCC payloads.
+    /// Reads exactly `dst.len()` bytes using a 256 KB userspace buffer to absorb full H.264
+    /// IDR keyframes and minimize kernel `recv()` syscalls across 128-byte headers + payloads.
     fn read_exact_stoppable(&mut self, dst: &mut [u8], stop: &AtomicBool) -> io::Result<bool> {
         let mut out_pos = 0usize;
         while out_pos < dst.len() {
@@ -653,8 +670,8 @@ impl BufferedNonBlockingTcp {
                 out_pos += take;
                 continue;
             }
-            // Large remaining read (>= 32 KB) bypasses intermediate buffer copy directly into dst.
-            if dst.len() - out_pos >= 32768 {
+            // Very large remaining read (>= 128 KB) bypasses intermediate buffer copy directly into dst.
+            if dst.len() - out_pos >= 131_072 {
                 match self.stream.read(&mut dst[out_pos..]) {
                     Ok(0) => return Ok(false),
                     Ok(n) => out_pos += n,
@@ -663,7 +680,7 @@ impl BufferedNonBlockingTcp {
                             || e.kind() == io::ErrorKind::TimedOut
                             || e.kind() == io::ErrorKind::Interrupted =>
                     {
-                        let _ = wait_tcp_readable(&self.stream, 50);
+                        let _ = wait_tcp_readable(&self.stream, 15);
                     }
                     Err(e) => return Err(e),
                 }
@@ -679,7 +696,7 @@ impl BufferedNonBlockingTcp {
                         || e.kind() == io::ErrorKind::TimedOut
                         || e.kind() == io::ErrorKind::Interrupted =>
                 {
-                    let _ = wait_tcp_readable(&self.stream, 50);
+                    let _ = wait_tcp_readable(&self.stream, 15);
                 }
                 Err(e) => return Err(e),
             }
@@ -792,7 +809,7 @@ fn process_single_mirror_stream(
 
         match kind {
             1 => {
-                // Unencrypted avcC codec header (SPS + PPS) — NEVER advances CTR keystream.
+                // Unencrypted avcC codec header (SPS + PPS) - NEVER advances CTR keystream.
                 let (fallback_w, fallback_h) = extract_header_fallback_dims(&hdr);
                 if let Some(cfg) = parse_avcc_config(&payload, fallback_w, fallback_h) {
                     decryptor.set_nal_len_size(cfg.nal_len_size as usize);
@@ -807,7 +824,7 @@ fn process_single_mirror_stream(
                 }
             }
             0 => {
-                // Encrypted H.264 AVCC Access Unit — ALWAYS advances continuous AES-128-CTR by exact `size`.
+                // Encrypted H.264 AVCC Access Unit - ALWAYS advances continuous AES-128-CTR by exact `size`.
                 k0_count = k0_count.saturating_add(1);
                 super::inc_trace_tcp_video_packets();
                 match decryptor.decrypt_in_place(&mut payload) {
@@ -877,15 +894,25 @@ pub fn run_mirror_listener(
     listener: TcpListener,
     stream_key: [u8; 16],
     stream_iv: [u8; 16],
+    expected_peer_ip: Option<IpAddr>,
     sink: Arc<dyn AirPlaySink>,
     stop: Arc<AtomicBool>,
 ) {
     let _ = listener.set_nonblocking(true);
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut conn_seq: u64 = 0;
+    let pinned_ip = expected_peer_ip.map(normalize_ip);
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer_addr)) => {
+                let peer_ip = normalize_ip(peer_addr.ip());
+                if !is_private_lan_ip(peer_ip)
+                    || pinned_ip.is_some_and(|exp| exp != peer_ip)
+                {
+                    record_airplay_trace("mirror_reject", "peer_ip_mismatch");
+                    drop(stream);
+                    continue;
+                }
                 conn_seq = conn_seq.saturating_add(1);
                 let seq = conn_seq;
                 let sink_c = sink.clone();
@@ -919,7 +946,7 @@ pub fn run_mirror_listener(
                         events: 0x0100, // POLLRDNORM
                         revents: 0,
                     };
-                    let _ = unsafe { WSAPoll(&mut pfd, 1, 35) };
+                    let _ = unsafe { WSAPoll(&mut pfd, 1, 10) };
                 }
                 #[cfg(not(windows))]
                 std::thread::sleep(Duration::from_millis(5));

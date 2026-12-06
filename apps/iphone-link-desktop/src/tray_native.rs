@@ -1,4 +1,4 @@
-//! Tahap 264 — Lightweight Win32 Message-Only System Tray Host (`NativeTrayHost`) for `--native-ui`.
+//! Tahap 264 - Lightweight Win32 Message-Only System Tray Host (`NativeTrayHost`) for `--native-ui`.
 //! Owns a hidden `HWND_MESSAGE` window registering `Shell_NotifyIconW` (via `window_dwm::register_tray_icon`)
 //! and popping up a native context menu using `TRAY_MENU_ITEMS`, with zero WebView2 dependency.
 

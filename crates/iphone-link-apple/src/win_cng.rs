@@ -591,9 +591,9 @@ mod native {
                 offset += take;
             }
 
-            // 2. Fast batched path: encrypt up to 256 counter blocks (4096 B) per CNG call
-            // using fixed stack scratch arrays (zero heap allocations per video frame).
-            const BATCH_BLOCKS: usize = 256;
+            // 2. Fast batched path: encrypt up to 1024 counter blocks (16 KB) per CNG call
+            // using fixed stack scratch arrays and 64-bit word XOR (zero heap allocations).
+            const BATCH_BLOCKS: usize = 1024;
             let remaining_full_blocks = (data.len() - offset) / 16;
             if remaining_full_blocks > 0 {
                 let mut ctr_in = [0u8; BATCH_BLOCKS * 16];
@@ -607,8 +607,18 @@ mod native {
                         self.counter = self.counter.wrapping_add(1);
                     }
                     self.encrypt_ecb_blocks(&ctr_in[..byte_len], &mut ks_out[..byte_len])?;
-                    for i in 0..byte_len {
-                        data[offset + i] ^= ks_out[i];
+                    let dst = &mut data[offset..offset + byte_len];
+                    let src = &ks_out[..byte_len];
+                    let mut i = 0usize;
+                    while i + 8 <= byte_len {
+                        let a = u64::from_ne_bytes(dst[i..i + 8].try_into().unwrap());
+                        let b = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+                        dst[i..i + 8].copy_from_slice(&(a ^ b).to_ne_bytes());
+                        i += 8;
+                    }
+                    while i < byte_len {
+                        dst[i] ^= src[i];
+                        i += 1;
                     }
                     offset += byte_len;
                     blocks_left -= batch;
@@ -717,7 +727,7 @@ mod native {
                 return Ok(());
             }
             let mut iv_copy = *iv;
-            let mut stack_buf = [0u8; 4096];
+            let mut stack_buf = [0u8; 512];
             let mut heap_buf: Vec<u8> = Vec::new();
             let out: &mut [u8] = if full_blocks <= stack_buf.len() {
                 &mut stack_buf[..full_blocks]

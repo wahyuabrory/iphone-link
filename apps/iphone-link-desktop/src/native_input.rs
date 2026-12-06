@@ -1,4 +1,4 @@
-//! Tahap 265 — Full 1:1 Native Input Engine for `--native-ui` (`LiveVideoHwnd`, Win32 Subclass, & Slint).
+//! Tahap 265 - Full 1:1 Native Input Engine for `--native-ui` (`LiveVideoHwnd`, Win32 Subclass, & Slint).
 //! Provides inverse-transformed touch routing, 120 Hz (`8 ms`) `ContinuousTouchpadScrollEngine`
 //! with Precision Touchpad fractional deltas & seamless re-anchor, 1:1 horizontal 2-finger swipe,
 //! Ctrl+Wheel pinch zoom, Ctrl->Cmd iOS shortcuts, 4-step Shift Latching typing, PIN-Input Safe Guard,
@@ -350,7 +350,9 @@ pub const DISCRETE_WHEEL_SCROLL_GAIN: f64 = 0.125;
 pub const DISCRETE_WHEEL_SMOOTHING_ALPHA: f64 = 0.54;
 pub const DISCRETE_WHEEL_IDLE_RELEASE_MS: u64 = 36;
 pub const SETTLE_BRAKE_TICKS: u8 = 4;
-pub const PINCH_IDLE_RELEASE_MS: u64 = 95;
+pub const PINCH_IDLE_RELEASE_MS: u64 = 420;
+/// Stationary hold heartbeat interval while pinch contacts remain held (`touching = true`).
+pub const PINCH_HOLD_REFRESH_MS: u64 = 240;
 pub const AXIS_LOCK_WINDOW_MS: u64 = 95;
 pub const VERTICAL_HWHEEL_SUPPRESS_MS: u64 = 50;
 pub const HWHEEL_SUPPRESS_MAX_DELTA: i32 = 90;
@@ -1045,21 +1047,31 @@ impl ScrollTickPlanner {
 
 /// Live 120 Hz 2-finger pinch zoom planner driven by `Ctrl+Wheel` (both discrete mouse wheel
 /// and continuous Windows Precision Touchpad pinch gestures).
+///
+/// Holds both virtual contacts pressed (`touching = true`) indefinitely while either:
+/// - `>= 2` fingers physically remain on a Windows Precision Touchpad (`WM_INPUT`), OR
+/// - physical `Ctrl` remains held down during `Ctrl+Wheel` zoom.
+/// Releases immediately (`<= 8 ms`) as soon as fingers lift or `Ctrl` is released.
 #[derive(Debug, Clone, Default)]
 pub struct PinchZoomPlanner {
     pub active: bool,
     pub sent_down: bool,
+    pub had_explicit_hold: bool,
     pub center_x: u16,
     pub center_y: u16,
     pub cur_span: f64,
     pub target_span: f64,
     pub last_event_at: Option<Instant>,
+    pub last_hold_refresh_at: Option<Instant>,
 }
 
 impl PinchZoomPlanner {
     fn build_contacts(cx: u16, cy: u16, span: f64, touching: bool) -> [TouchscreenContact; 2] {
-        let half = (span * 0.5).round().clamp(1000.0, 26000.0) as u16;
-        let half_y = half / 2;
+        let max_half_x = cx.saturating_sub(1000).min(64535u16.saturating_sub(cx));
+        let max_half_y = cy.saturating_sub(1000).min(64535u16.saturating_sub(cy));
+        let max_half = max_half_x.min(max_half_y.saturating_mul(2)).max(1000);
+        let half = (span * 0.5).round().clamp(1000.0, f64::from(max_half).min(28000.0)) as u16;
+        let half_y = (half / 2).min(max_half_y);
         let x0 = cx.saturating_sub(half).max(1000);
         let y0 = cy.saturating_sub(half_y).max(1000);
         let x1 = cx.saturating_add(half).min(64535);
@@ -1084,29 +1096,37 @@ impl PinchZoomPlanner {
         if delta_y == 0 {
             return;
         }
-        let cx = hid_x.clamp(12_000, 53_535);
-        let cy = hid_y.clamp(12_000, 53_535);
+        let cx = hid_x.clamp(10_000, 55_535);
+        let cy = hid_y.clamp(10_000, 55_535);
         let scale = (speed_pct.clamp(30, 200) as f64) / 100.0;
         let span_delta = (delta_y as f64 / 120.0) * 11_000.0 * scale;
+        let now = Instant::now();
         if !self.active {
             self.active = true;
             self.sent_down = false;
+            self.had_explicit_hold = false;
             self.center_x = cx;
             self.center_y = cy;
-            self.cur_span = if delta_y > 0 { 11_000.0 } else { 30_000.0 };
-            self.target_span = (self.cur_span + span_delta).clamp(4_500.0, 44_000.0);
+            self.cur_span = if delta_y > 0 { 9_000.0 } else { 34_000.0 };
+            self.target_span = (self.cur_span + span_delta).clamp(3_500.0, 52_000.0);
+            self.last_hold_refresh_at = Some(now);
         } else {
-            self.target_span = (self.target_span + span_delta).clamp(4_500.0, 44_000.0);
+            self.target_span = (self.target_span + span_delta).clamp(3_500.0, 52_000.0);
         }
-        self.last_event_at = Some(Instant::now());
+        self.last_event_at = Some(now);
     }
 
-    pub fn advance_tick(&mut self) -> Option<[TouchscreenContact; 2]> {
+    pub fn advance_tick(&mut self, hold_active: bool) -> Option<[TouchscreenContact; 2]> {
         if !self.active {
             return None;
         }
+        if hold_active {
+            self.had_explicit_hold = true;
+        }
+        let now = Instant::now();
         if !self.sent_down {
             self.sent_down = true;
+            self.last_hold_refresh_at = Some(now);
             return Some(Self::build_contacts(
                 self.center_x,
                 self.center_y,
@@ -1115,18 +1135,49 @@ impl PinchZoomPlanner {
             ));
         }
         let diff = self.target_span - self.cur_span;
-        if diff.abs() >= 120.0 {
-            let step = if diff.abs() <= 240.0 {
+        if diff.abs() >= 80.0 {
+            let step = if diff.abs() <= 200.0 {
                 diff
             } else {
-                (diff * 0.42).clamp(-3200.0, 3200.0)
+                (diff * 0.45).clamp(-3600.0, 3600.0)
             };
-            self.cur_span = (self.cur_span + step).clamp(4_500.0, 44_000.0);
+            self.cur_span = (self.cur_span + step).clamp(3_500.0, 52_000.0);
+            self.last_hold_refresh_at = Some(now);
             return Some(Self::build_contacts(
                 self.center_x,
                 self.center_y,
                 self.cur_span,
                 true,
+            ));
+        }
+        // Keep both virtual contacts planted while fingers remain on the touchpad or Ctrl is held.
+        if hold_active {
+            let need_refresh = self
+                .last_hold_refresh_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(PINCH_HOLD_REFRESH_MS));
+            if need_refresh {
+                self.last_hold_refresh_at = Some(now);
+                return Some(Self::build_contacts(
+                    self.center_x,
+                    self.center_y,
+                    self.cur_span,
+                    true,
+                ));
+            }
+            return None;
+        }
+        // Explicit hold just ended (touchpad fingers lifted or Ctrl released): release immediately!
+        if self.had_explicit_hold {
+            self.active = false;
+            self.sent_down = false;
+            self.had_explicit_hold = false;
+            self.last_event_at = None;
+            self.last_hold_refresh_at = None;
+            return Some(Self::build_contacts(
+                self.center_x,
+                self.center_y,
+                self.cur_span,
+                false,
             ));
         }
         let idle_ms = self
@@ -1136,7 +1187,9 @@ impl PinchZoomPlanner {
         if idle_ms >= PINCH_IDLE_RELEASE_MS {
             self.active = false;
             self.sent_down = false;
+            self.had_explicit_hold = false;
             self.last_event_at = None;
+            self.last_hold_refresh_at = None;
             return Some(Self::build_contacts(
                 self.center_x,
                 self.center_y,
@@ -1154,7 +1207,9 @@ impl PinchZoomPlanner {
         let emit_lift = self.sent_down;
         self.active = false;
         self.sent_down = false;
+        self.had_explicit_hold = false;
         self.last_event_at = None;
+        self.last_hold_refresh_at = None;
         if emit_lift {
             Some(Self::build_contacts(
                 self.center_x,
@@ -1171,6 +1226,7 @@ impl PinchZoomPlanner {
 struct ScrollWorkerShared {
     planner: ScrollTickPlanner,
     pinch: PinchZoomPlanner,
+    ctrl_held: bool,
     last_event_at: Instant,
     stop: bool,
 }
@@ -1192,6 +1248,7 @@ impl FluidTouchpadEngine {
             Mutex::new(ScrollWorkerShared {
                 planner: ScrollTickPlanner::default(),
                 pinch: PinchZoomPlanner::default(),
+                ctrl_held: false,
                 last_event_at: Instant::now(),
                 stop: false,
             }),
@@ -1246,7 +1303,9 @@ impl FluidTouchpadEngine {
                                 (Vec::new(), lift_pinch, false, true)
                             }
                         } else if g.pinch.active {
-                            let p_frame = g.pinch.advance_tick();
+                            let hold_active = g.ctrl_held
+                                || crate::dcomp_presenter::is_touchpad_pinch_held();
+                            let p_frame = g.pinch.advance_tick(hold_active);
                             (Vec::new(), p_frame, g.pinch.active, false)
                         } else {
                             let idle_ms = g.last_event_at.elapsed().as_millis() as u64;
@@ -1296,6 +1355,18 @@ impl FluidTouchpadEngine {
             .ok();
 
         Self { shared, worker }
+    }
+
+    pub fn set_ctrl_held(&self, held: bool) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut g) = lock.lock() {
+            if g.ctrl_held != held {
+                g.ctrl_held = held;
+                if g.pinch.active {
+                    cvar.notify_one();
+                }
+            }
+        }
     }
 
     pub fn push_pinch_delta(&self, hid_x: u16, hid_y: u16, delta_y: i32, speed_pct: u32) {
@@ -1620,6 +1691,10 @@ impl NativeInputRouter {
         }
     }
 
+    pub fn set_ctrl_held(&self, held: bool) {
+        self.scroll_engine.set_ctrl_held(held);
+    }
+
     pub fn cancel_active_touch(&self) {
         self.scroll_engine.cancel_active_touch();
     }
@@ -1746,6 +1821,9 @@ impl NativeInputRouter {
                 let _ = dispatch_char_with_shift_latching(ch);
             }
             StageKeyEvent::KeyUp { vk, .. } => {
+                if matches!(vk, 0x11 | 0xA2 | 0xA3) {
+                    self.scroll_engine.set_ctrl_held(false);
+                }
                 let _ = self
                     .suppressed_vk
                     .compare_exchange(vk, 0, Ordering::SeqCst, Ordering::Relaxed);

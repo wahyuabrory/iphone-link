@@ -8,7 +8,7 @@ pub use aac_decoder::{AacEldDecoder, SharedAacDecoder};
 pub use jitter_buffer::AdaptiveAudioBuffer;
 pub use wasapi_output::{
     probe_wasapi_and_mmcss, probe_wasapi_shared_engine, MmcssProbeResult, NativeWasapiRenderer,
-    WasapiProbeReport, WasapiStreamConfig,
+    WasapiLoopbackCapturer, WasapiProbeReport, WasapiStreamConfig,
 };
 
 use std::ffi::c_void;

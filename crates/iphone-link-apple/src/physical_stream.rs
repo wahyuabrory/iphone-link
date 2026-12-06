@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
@@ -2931,7 +2931,11 @@ pub fn process_rtp_video_packet_guarded(
             .any(|n| !n.is_empty() && matches!((n[0] >> 1) & 0x3F, 16..=21));
         if *codec_ready && (*sent_first_key || has_key) {
             *sent_first_key = true;
-            crate::mirror::global_on_physical_video_frame(complete_au, has_key);
+            crate::mirror::global_on_physical_video_frame_for_gen(
+                session_gen,
+                complete_au,
+                has_key,
+            );
             if has_key {
                 crate::mirror::clear_live_pli_request();
             }
@@ -3408,12 +3412,28 @@ pub fn enqueue_physical_hid_command_nowait(cmd: PhysicalHidCommand) -> bool {
     tx.send(PhysicalHidEnvelope { cmd, ack: None }).is_ok()
 }
 
-struct HidSlotGuard;
+static HID_SLOT_OWNER: AtomicU64 = AtomicU64::new(0);
+
+struct HidSlotGuard(u64);
+impl HidSlotGuard {
+    fn acquire(tx: mpsc::Sender<PhysicalHidEnvelope>, ready: bool) -> Self {
+        let token = HID_SLOT_OWNER.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if let Ok(mut g) = hid_tx_slot().lock() {
+            *g = Some(tx);
+        }
+        PHYSICAL_HID_ACTIVE.store(ready, Ordering::SeqCst);
+        Self(token)
+    }
+}
 impl Drop for HidSlotGuard {
     fn drop(&mut self) {
-        PHYSICAL_HID_ACTIVE.store(false, Ordering::SeqCst);
-        if let Ok(mut g) = hid_tx_slot().lock() {
-            *g = None;
+        if HID_SLOT_OWNER.load(Ordering::SeqCst) == self.0 {
+            PHYSICAL_HID_ACTIVE.store(false, Ordering::SeqCst);
+            if let Ok(mut g) = hid_tx_slot().lock() {
+                if HID_SLOT_OWNER.load(Ordering::SeqCst) == self.0 {
+                    *g = None;
+                }
+            }
         }
     }
 }
@@ -3587,12 +3607,181 @@ pub fn take_pending_iphone_clipboard_updates() -> Vec<PasteboardIncoming> {
     out
 }
 
-struct PasteboardSlotGuard;
+static PB_SLOT_OWNER: AtomicU64 = AtomicU64::new(0);
+
+// ============================================================================
+// Zero-Teardown CoreDevice Tunnel Handoff (`Auto <-> AirPlay`)
+// Keeps `CdTunnelRouter`, `Indigo` HID, `UHID` keyboard, `Pasteboard`, and
+// `FileXfer` alive across `Auto <-> AirPlay` switches (0 ms HID dropout,
+// immediate `stopmediastream` to unlock iPhone Camera, and ~250 ms Display resume).
+// ============================================================================
+
+const TUNNEL_MODE_DISPLAY: u8 = 0;
+const TUNNEL_MODE_AIRPLAY_HID: u8 = 1;
+const TUNNEL_MODE_RESUME_DISPLAY: u8 = 2;
+
+static TUNNEL_HANDOFF_OWNER: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TUNNEL_HANDOFF: OnceLock<Mutex<Option<ActiveTunnelHandoff>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct ActiveTunnelHandoff {
+    owner_token: u64,
+    active_gen: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    mode: Arc<AtomicU8>,
+    tunnel_ready: Arc<AtomicBool>,
+    can_resume_display: Arc<AtomicBool>,
+    hid_ready: Arc<AtomicBool>,
+    is_wifi: bool,
+}
+
+fn active_tunnel_handoff_slot() -> &'static Mutex<Option<ActiveTunnelHandoff>> {
+    ACTIVE_TUNNEL_HANDOFF.get_or_init(|| Mutex::new(None))
+}
+
+#[inline]
+fn tunnel_gen_matches(active_gen: &AtomicU64) -> bool {
+    let my_gen = active_gen.load(Ordering::Acquire);
+    let live = crate::mirror::current_live_session_gen();
+    my_gen == live || my_gen == u64::MAX
+}
+
+struct ActiveTunnelHandoffGuard {
+    owner_token: u64,
+    handoff: ActiveTunnelHandoff,
+}
+
+impl ActiveTunnelHandoffGuard {
+    fn register(
+        active_gen: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+        mode: Arc<AtomicU8>,
+        hid_ready: bool,
+        can_resume_display: bool,
+        is_wifi: bool,
+    ) -> Self {
+        let owner_token = TUNNEL_HANDOFF_OWNER
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let handoff = ActiveTunnelHandoff {
+            owner_token,
+            active_gen,
+            stop,
+            mode,
+            tunnel_ready: Arc::new(AtomicBool::new(true)),
+            can_resume_display: Arc::new(AtomicBool::new(can_resume_display)),
+            hid_ready: Arc::new(AtomicBool::new(hid_ready)),
+            is_wifi,
+        };
+        if let Ok(mut slot) = active_tunnel_handoff_slot().lock() {
+            *slot = Some(handoff.clone());
+        }
+        Self {
+            owner_token,
+            handoff,
+        }
+    }
+}
+
+impl Drop for ActiveTunnelHandoffGuard {
+    fn drop(&mut self) {
+        self.handoff.tunnel_ready.store(false, Ordering::SeqCst);
+        self.handoff.can_resume_display.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = active_tunnel_handoff_slot().lock() {
+            if slot.as_ref().is_some_and(|h| h.owner_token == self.owner_token) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Begins a zero-teardown downgrade of the live CoreDevice DisplayService tunnel into
+/// AirPlay HID-only mode. Must be paired with `commit_live_tunnel_handoff_to_airplay_hid`
+/// right after `LIVE_SESSION_GEN` is bumped.
+pub fn begin_live_tunnel_handoff_to_airplay_hid() -> Option<(u64, Arc<AtomicBool>, bool)> {
+    let slot = active_tunnel_handoff_slot().lock().ok()?;
+    let h = slot.as_ref()?;
+    if h.stop.load(Ordering::Relaxed) || !h.tunnel_ready.load(Ordering::Acquire) {
+        return None;
+    }
+    h.active_gen.store(u64::MAX, Ordering::SeqCst);
+    h.mode.store(TUNNEL_MODE_AIRPLAY_HID, Ordering::SeqCst);
+    Some((h.owner_token, h.stop.clone(), h.hid_ready.load(Ordering::Acquire)))
+}
+
+/// Commits the new AirPlay `session_gen` onto the reused CoreDevice HID-only tunnel.
+pub fn commit_live_tunnel_handoff_to_airplay_hid(owner_token: u64, new_gen: u64) {
+    if let Ok(slot) = active_tunnel_handoff_slot().lock() {
+        if let Some(h) = slot.as_ref().filter(|h| h.owner_token == owner_token) {
+            h.active_gen.store(new_gen, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Returns `true` when an already-open CoreDevice tunnel (from Auto or AirPlay HID companion)
+/// can immediately resume `DisplayService` in place without mDNS or TLS-PSK reconnect.
+pub fn can_resume_live_tunnel_display() -> bool {
+    active_tunnel_handoff_slot()
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|h| {
+            !h.stop.load(Ordering::Relaxed)
+                && h.tunnel_ready.load(Ordering::Acquire)
+                && h.can_resume_display.load(Ordering::Acquire)
+        }))
+        .unwrap_or(false)
+}
+
+/// Begins an in-place upgrade of the live AirPlay HID-only CoreDevice tunnel back into
+/// `DisplayService` HEVC streaming (`AirPlay -> Auto` in ~250 ms with 0 ms HID dropout).
+pub fn begin_live_tunnel_handoff_to_display() -> Option<(u64, Arc<AtomicBool>, bool)> {
+    let slot = active_tunnel_handoff_slot().lock().ok()?;
+    let h = slot.as_ref()?;
+    if h.stop.load(Ordering::Relaxed)
+        || !h.tunnel_ready.load(Ordering::Acquire)
+        || !h.can_resume_display.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    h.active_gen.store(u64::MAX, Ordering::SeqCst);
+    Some((h.owner_token, h.stop.clone(), h.is_wifi))
+}
+
+/// Commits the new Auto `session_gen` and wakes the reused CoreDevice tunnel to call `startmediastream`.
+pub fn commit_live_tunnel_handoff_to_display(owner_token: u64, new_gen: u64) {
+    if let Ok(slot) = active_tunnel_handoff_slot().lock() {
+        if let Some(h) = slot.as_ref().filter(|h| h.owner_token == owner_token) {
+            h.active_gen.store(new_gen, Ordering::SeqCst);
+            h.mode.store(TUNNEL_MODE_RESUME_DISPLAY, Ordering::SeqCst);
+        }
+    }
+}
+
+struct PasteboardSlotGuard(Option<u64>);
+impl PasteboardSlotGuard {
+    fn empty() -> Self {
+        Self(None)
+    }
+    fn install(&mut self, tx: mpsc::Sender<PasteboardEnvelope>) {
+        let token = PB_SLOT_OWNER.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if let Ok(mut g) = pb_tx_slot().lock() {
+            *g = Some(tx);
+        }
+        PHYSICAL_PASTEBOARD_ACTIVE.store(true, Ordering::SeqCst);
+        self.0 = Some(token);
+    }
+}
 impl Drop for PasteboardSlotGuard {
     fn drop(&mut self) {
-        PHYSICAL_PASTEBOARD_ACTIVE.store(false, Ordering::SeqCst);
-        if let Ok(mut g) = pb_tx_slot().lock() {
-            *g = None;
+        if let Some(tok) = self.0 {
+            if PB_SLOT_OWNER.load(Ordering::SeqCst) == tok {
+                PHYSICAL_PASTEBOARD_ACTIVE.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = pb_tx_slot().lock() {
+                    if PB_SLOT_OWNER.load(Ordering::SeqCst) == tok {
+                        *g = None;
+                    }
+                }
+            }
         }
     }
 }
@@ -3926,7 +4115,7 @@ async fn resolve_and_emit_pasteboard_snapshot(
 fn spawn_physical_pasteboard_worker(
     router: Arc<CdTunnelRouter>,
     pasteboard_port: u16,
-    session_gen: u64,
+    active_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<PasteboardEnvelope>,
 ) {
@@ -3936,6 +4125,7 @@ fn spawn_physical_pasteboard_worker(
     // 1. Command + reliable changeCount poll worker (PC -> iPhone SET + iPhone -> PC PULL/RESOLVE)
     let router_cmd = router.clone();
     let stop_cmd = stop.clone();
+    let gen_cmd = active_gen.clone();
     let _ = std::thread::Builder::new()
         .name("iphone-pasteboard-cmd".into())
         .spawn(move || {
@@ -3968,7 +4158,7 @@ fn spawn_physical_pasteboard_worker(
                     }
                 }
                 while !stop_cmd.load(Ordering::Relaxed)
-                    && crate::mirror::current_live_session_gen() == session_gen
+                    && tunnel_gen_matches(&gen_cmd)
                 {
                     let env_opt = match rx.recv_timeout(Duration::from_millis(120)) {
                         Ok(e) => Some(e),
@@ -4197,7 +4387,7 @@ fn spawn_physical_pasteboard_worker(
                 use idevice::services::core_device::{DataInclusionPolicy, GENERAL_PASTEBOARD};
                 let mut last_push_err_at = Instant::now() - Duration::from_secs(30);
                 while !stop.load(Ordering::Relaxed)
-                    && crate::mirror::current_live_session_gen() == session_gen
+                    && tunnel_gen_matches(&active_gen)
                 {
                     let mut client = match open_pasteboard_client(&router, pasteboard_port).await {
                         Ok(c) => c,
@@ -4221,7 +4411,7 @@ fn spawn_physical_pasteboard_worker(
                     crate::diag_log::record("pasteboard", "autonotify=enabled");
                     loop {
                         if stop.load(Ordering::Relaxed)
-                            || crate::mirror::current_live_session_gen() != session_gen
+                            || !tunnel_gen_matches(&active_gen)
                         {
                             return;
                         }
@@ -4275,12 +4465,33 @@ fn file_xfer_tx_slot() -> &'static Mutex<Option<mpsc::Sender<FileXferRequest>>> 
     PHYSICAL_FILE_XFER_TX.get_or_init(|| Mutex::new(None))
 }
 
-struct FileXferSlotGuard;
+static FX_SLOT_OWNER: AtomicU64 = AtomicU64::new(0);
+
+struct FileXferSlotGuard(Option<u64>);
+impl FileXferSlotGuard {
+    fn empty() -> Self {
+        Self(None)
+    }
+    fn install(&mut self, tx: mpsc::Sender<FileXferRequest>) {
+        let token = FX_SLOT_OWNER.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if let Ok(mut g) = file_xfer_tx_slot().lock() {
+            *g = Some(tx);
+        }
+        PHYSICAL_FILE_XFER_ACTIVE.store(true, Ordering::SeqCst);
+        self.0 = Some(token);
+    }
+}
 impl Drop for FileXferSlotGuard {
     fn drop(&mut self) {
-        PHYSICAL_FILE_XFER_ACTIVE.store(false, Ordering::SeqCst);
-        if let Ok(mut g) = file_xfer_tx_slot().lock() {
-            *g = None;
+        if let Some(tok) = self.0 {
+            if FX_SLOT_OWNER.load(Ordering::SeqCst) == tok {
+                PHYSICAL_FILE_XFER_ACTIVE.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = file_xfer_tx_slot().lock() {
+                    if FX_SLOT_OWNER.load(Ordering::SeqCst) == tok {
+                        *g = None;
+                    }
+                }
+            }
         }
     }
 }
@@ -4657,7 +4868,7 @@ fn spawn_physical_file_xfer_worker(
     inst_port: u16,
     ha_port: u16,
     afc_port: u16,
-    session_gen: u64,
+    active_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<FileXferRequest>,
 ) {
@@ -4667,7 +4878,7 @@ fn spawn_physical_file_xfer_worker(
             runtime().block_on(async move {
                 let mut cached_target: Option<(String, String)> = None;
                 while !stop.load(Ordering::Relaxed)
-                    && crate::mirror::current_live_session_gen() == session_gen
+                    && tunnel_gen_matches(&active_gen)
                 {
                     let req = match rx.recv_timeout(Duration::from_millis(250)) {
                         Ok(r) => r,
@@ -4920,7 +5131,7 @@ fn spawn_physical_hid_worker(
     router: Arc<CdTunnelRouter>,
     indigo_port: u16,
     uhid_port: u16,
-    session_gen: u64,
+    active_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<PhysicalHidEnvelope>,
 ) {
@@ -4982,10 +5193,10 @@ fn spawn_physical_hid_worker(
                 };
 
                 while !stop.load(Ordering::Relaxed)
-                    && crate::mirror::current_live_session_gen() == session_gen
+                    && tunnel_gen_matches(&active_gen)
                 {
                     // Tahap 243 Pilar 1 (1:1 ZenLink Parity): Keep indigo_xpc & uhid_xpc 100% passive-calm
-                    // (drain-only) during live streaming — answer every iOS TCP ACK, HTTP/2 PING ACK, and
+                    // (drain-only) during live streaming - answer every iOS TCP ACK, HTTP/2 PING ACK, and
                     // WINDOW_UPDATE, and NEVER send unsolicited HTTP/2 PING or force-reopen idle indigo_xpc
                     // at t=30..35s (which previously destabilized iOS remoted/RTP for 20 seconds!).
                     let drain_both = |ind_opt: &mut Option<XpcH2Session>,
@@ -6326,7 +6537,7 @@ async fn run_physical_usb_display_async_ex(
     }
     let dev = matched_dev.ok_or_else(|| {
         if last_err.is_empty() {
-            "iPhone USB tidak ditemukan di usbmuxd. Pastikan kabel terhubung dan layar iPhone terbuka.".to_string()
+            "USB iPhone not found in usbmuxd. Make sure the cable is connected and the iPhone is unlocked.".to_string()
         } else {
             crate::diag_log::sanitize_ui_no_raw_udid(&last_err)
         }
@@ -6340,8 +6551,8 @@ async fn run_physical_usb_display_async_ex(
         crate::mirror::update_stage_status(
             session_gen,
             2,
-            "Koneksi aman",
-            "Membuka terowongan CoreDeviceProxy TLS ke iPhone...",
+            "Secure connection",
+            "Opening USB CoreDeviceProxy TLS tunnel to iPhone...",
         );
     }
 
@@ -6352,18 +6563,18 @@ async fn run_physical_usb_display_async_ex(
     .await
     .map_err(|_| {
         crate::diag_log::record("usb_tunnel", "CoreDeviceProxy connect timeout (>10s)");
-        "Timeout membuka terowongan USB ke iPhone (>10 detik). Pastikan layar iPhone terbuka kuncinya, sudah mengetuk 'Percayai Komputer Ini' (Trust), dan layanan Apple Mobile Device Service (27015) aktif. / USB tunnel connection timed out (>10s). Ensure your iPhone is unlocked, 'Trust This Computer' is accepted, and Apple Mobile Device Service (27015) is running.".to_string()
+        "USB tunnel connection timed out (>10s). Ensure your iPhone is unlocked, 'Trust This Computer' is accepted, and Apple Mobile Device Service (27015) is running.".to_string()
     })?
     .map_err(|e| {
         let es = format!("{e}");
         crate::diag_log::record("usb_tunnel", &format!("CoreDeviceProxy error: {es}"));
         let low = es.to_ascii_lowercase();
         if low.contains("pairing") || low.contains("trust") || low.contains("password") || low.contains("locked") {
-            format!("iPhone belum dipercaya (Trust) atau layar masih terkunci: {es} / iPhone is locked or not trusted yet: {es}")
+            format!("iPhone is locked or not trusted yet: {es}")
         } else if low.contains("27015") || low.contains("connection refused") || low.contains("timed out") {
-            format!("Layanan Apple USB (port 27015) tidak merespons ({es}). Klik 'Perbaiki Driver' atau tutup 3uTools/iTunes bila sedang berjalan. / Apple USB Service (27015) did not respond ({es}).")
+            format!("Apple USB Service (port 27015) did not respond ({es}). Click 'Repair Driver' or close conflicting tools like 3uTools/iTunes.")
         } else {
-            format!("CoreDeviceProxy gagal: {es}")
+            format!("CoreDeviceProxy failed: {es}")
         }
     })?;
     let info = proxy.tunnel_info().clone();
@@ -6399,14 +6610,14 @@ async fn run_physical_wifi_lockdown_proxy(
 ) -> Result<(Box<dyn idevice::ReadWrite>, Ipv6Addr, Ipv6Addr, u16, Option<usize>), String> {
     let addr: SocketAddr = format!("{ip}:62078")
         .parse()
-        .map_err(|e| format!("Alamat IP Wi-Fi tidak valid ({ip}): {e}"))?;
+        .map_err(|e| format!("Invalid Wi-Fi IP address ({ip}): {e}"))?;
     let stream = tokio::time::timeout(
         Duration::from_millis(3000),
         tokio::net::TcpStream::connect(addr),
     )
     .await
-    .map_err(|_| format!("Timeout lockdown Wi-Fi ke {ip}:62078"))?
-    .map_err(|e| format!("Gagal konek lockdown Wi-Fi {ip}:62078: {e}"))?;
+    .map_err(|_| format!("Wi-Fi lockdown timed out connecting to {ip}:62078"))?
+    .map_err(|e| format!("Wi-Fi lockdown connect failed {ip}:62078: {e}"))?;
     let _ = stream.set_nodelay(true);
     crate::wifi::configure_low_latency_tokio_tcp(&stream);
 
@@ -6416,12 +6627,12 @@ async fn run_physical_wifi_lockdown_proxy(
         lockdown
             .start_session(pf)
             .await
-            .map_err(|e| format!("Lockdown TLS session Wi-Fi gagal: {e}"))?;
+            .map_err(|e| format!("Wi-Fi lockdown TLS session failed: {e}"))?;
     }
     let (svc_port, ssl) = lockdown
         .start_service("com.apple.internal.devicecompute.CoreDeviceProxy")
         .await
-        .map_err(|e| format!("StartService CoreDeviceProxy Wi-Fi ditolak: {e}"))?;
+        .map_err(|e| format!("Wi-Fi CoreDeviceProxy StartService rejected: {e}"))?;
 
     let svc_addr: SocketAddr = format!("{ip}:{svc_port}")
         .parse()
@@ -6431,8 +6642,8 @@ async fn run_physical_wifi_lockdown_proxy(
         tokio::net::TcpStream::connect(svc_addr),
     )
     .await
-    .map_err(|_| format!("Timeout konek CoreDeviceProxy Wi-Fi {svc_addr}"))?
-    .map_err(|e| format!("Gagal konek CoreDeviceProxy Wi-Fi {svc_addr}: {e}"))?;
+    .map_err(|_| format!("Wi-Fi CoreDeviceProxy connect timed out {svc_addr}"))?
+    .map_err(|e| format!("Wi-Fi CoreDeviceProxy connect failed {svc_addr}: {e}"))?;
     let _ = svc_tcp.set_nodelay(true);
     crate::wifi::configure_low_latency_tokio_tcp(&svc_tcp);
     #[cfg(windows)]
@@ -6445,18 +6656,18 @@ async fn run_physical_wifi_lockdown_proxy(
 
     let svc_rw: Box<dyn idevice::ReadWrite> = if ssl {
         let pf = pairing_opt.ok_or_else(|| {
-            "PairingFile Lockdown untuk iPhone tidak ditemukan. Hubungkan USB sekali lalu ketuk Trust.".to_string()
+            "Lockdown PairingFile for iPhone not found. Connect via USB once and tap Trust.".to_string()
         })?;
         idevice::tls::upgrade_client_tls(Box::new(svc_tcp), &pf)
             .await
-            .map_err(|e| format!("TLS CoreDeviceProxy Wi-Fi gagal: {e}"))?
+            .map_err(|e| format!("Wi-Fi CoreDeviceProxy TLS failed: {e}"))?
     } else {
         Box::new(svc_tcp)
     };
 
     let proxy = CoreDeviceProxy::new(Idevice::new(svc_rw, "iphone-link"))
         .await
-        .map_err(|e| format!("CoreDeviceProxy handshake Wi-Fi gagal: {e}"))?;
+        .map_err(|e| format!("Wi-Fi CoreDeviceProxy handshake failed: {e}"))?;
     let info = proxy.tunnel_info().clone();
     let src_ip: Ipv6Addr = info
         .client_address
@@ -6516,8 +6727,8 @@ async fn run_physical_wifi_display_async_ex(
         crate::diag_log::record("wifi_err", "missing_remote_plist");
         return Err(format_wifi_remote_pairing_error(
             &ip,
-            Some("record RemotePairing (remote_<udid>.plist) belum tersedia"),
-            false,
+            Some("RemotePairing record (remote_<udid>.plist) not found"),
+            true,
         ));
     }
     let stage_target = if ip.trim().is_empty() {
@@ -6529,8 +6740,8 @@ async fn run_physical_wifi_display_async_ex(
         crate::mirror::update_stage_status(
             session_gen,
             2,
-            "Koneksi aman",
-            &format!("Membuka terowongan RemotePairing TLS-PSK Wi-Fi ke {stage_target}..."),
+            "Secure connection",
+            &format!("Opening Wi-Fi RemotePairing TLS-PSK tunnel to {stage_target}..."),
         );
     }
 
@@ -6542,9 +6753,9 @@ async fn run_physical_wifi_display_async_ex(
                 crate::mirror::update_stage_status(
                     session_gen,
                     3,
-                    "Siapkan perangkat",
+                    "Preparing device",
                     &format!(
-                        "Terowongan Wi-Fi RemotePairing TLS-PSK aktif ({}:{}) - memulai DisplayService...",
+                        "Wi-Fi RemotePairing TLS-PSK tunnel active ({}:{}) - starting DisplayService...",
                         raw_rp.resolved_ip, raw_rp.resolved_port
                     ),
                 );
@@ -6820,12 +7031,599 @@ async fn run_physical_tunnel_display_async(
         crate::mirror::update_stage_status(
             session_gen,
             3,
-            "Siapkan perangkat",
-            "Memulai layanan layar DisplayService iPhone...",
+            "Preparing device",
+            "Starting iPhone DisplayService stream...",
         );
     }
 
-    let mut disp_xpc = XpcH2Session::open(&router, disp_port).await?;
+    let (disp_xpc, mut dev_id_str, mut rtcp_port, mut ours_ssrc, mut theirs_ssrc) =
+        open_display_media_stream(&router, disp_port).await?;
+
+    let active_gen = Arc::new(AtomicU64::new(session_gen));
+    let tunnel_mode = Arc::new(AtomicU8::new(TUNNEL_MODE_DISPLAY));
+    let (hid_tx, hid_rx) = mpsc::channel::<PhysicalHidEnvelope>();
+    let hid_ready = indigo_port > 0 || uhid_port > 0;
+    let _hid_guard = HidSlotGuard::acquire(hid_tx, hid_ready);
+    let _handoff_guard = ActiveTunnelHandoffGuard::register(
+        active_gen.clone(),
+        stop.clone(),
+        tunnel_mode.clone(),
+        hid_ready,
+        disp_port > 0,
+        is_wifi_transport,
+    );
+    if gate_only {
+        crate::mirror::set_hybrid_hid_available(session_gen, hid_ready);
+    }
+    if hid_ready {
+        spawn_physical_hid_worker(
+            router.clone(),
+            indigo_port,
+            uhid_port,
+            active_gen.clone(),
+            stop.clone(),
+            hid_rx,
+        );
+    }
+    let mut _pb_guard = PasteboardSlotGuard::empty();
+    crate::diag_log::record("pasteboard", &format!("port={pasteboard_port}"));
+    if pasteboard_port > 0 {
+        let (pb_tx, pb_rx) = mpsc::channel::<PasteboardEnvelope>();
+        _pb_guard.install(pb_tx);
+        spawn_physical_pasteboard_worker(
+            router.clone(),
+            pasteboard_port,
+            active_gen.clone(),
+            stop.clone(),
+            pb_rx,
+        );
+    }
+    let mut _fx_guard = FileXferSlotGuard::empty();
+    crate::diag_log::record(
+        "file_xfer",
+        &format!(
+            "inst={} ha={} afc={}",
+            ports.inst_proxy, ports.house_arrest, ports.afc
+        ),
+    );
+    if ports.house_arrest > 0 || ports.afc > 0 {
+        let (fx_tx, fx_rx) = mpsc::channel::<FileXferRequest>();
+        _fx_guard.install(fx_tx);
+        spawn_physical_file_xfer_worker(
+            router.clone(),
+            ports.inst_proxy,
+            ports.house_arrest,
+            ports.afc,
+            active_gen.clone(),
+            stop.clone(),
+            fx_rx,
+        );
+    }
+
+    if !gate_only {
+        crate::mirror::update_stage_status(
+            session_gen,
+            4,
+            "Starting stream",
+            &format!(
+                "Receiving H.265/HEVC video stream (RTCP port={rtcp_port}, ours=0x{ours_ssrc:08x}, theirs=0x{theirs_ssrc:08x})..."
+            ),
+        );
+    }
+
+    let mut picker = Picker::new();
+    let mut depack = HevcDepacketizer::new();
+    let mut au = Vec::new();
+    let mut codec_ready = false;
+    let mut last_applied_sps: Option<Vec<u8>> = None;
+    let mut sent_first_key = false;
+    let mut fir_seq = 1u8;
+    let mut highest_seq = 0u32;
+    let mut last_sr_ntp_mid = 0u32;
+    let mut last_sr_recv_at: Option<Instant> = None;
+    let mut last_pkt_at = Instant::now();
+    let mut last_any_tunnel_rx_at = Instant::now();
+    let mut last_rtcp_at = Instant::now();
+    let mut last_pli_at = Instant::now() - Duration::from_secs(1);
+    let mut last_ctrl_drain_at = Instant::now();
+    let mut soft_pli_sent_for_silence = false;
+    let mut disp_xpc_opt = Some(disp_xpc);
+    let mut rsd_xpc_opt = Some(rsd_xpc);
+    let mut prev_pkt_seq: Option<u16> = None;
+    let mut fu_in_progress = false;
+    let mut au_in_progress = false;
+    let mut last_gap_pli_at = Instant::now() - Duration::from_secs(5);
+    let stream_started_at = Instant::now();
+    let mut video_frames_count: u64 = 0;
+    let mut rtcp_sr_count: u64 = 0;
+
+    // Tahap 243 ROOT-CAUSE FIX (Xcode / Golden v4.0.0 Byte-Exact RTCP RR + Empty-CNAME SDES):
+    // Apple AVConference enables `RTCPTimeoutEnabled=True, RTCPTimeoutInterval=20s` and negotiates
+    // `allowRTCPFB=0`. Previously, appending unnegotiated Google REMB (`PT=206 FMT=15`) and/or a
+    // mismatched fallback `ours_ssrc` (`0x41424344` when negative Int64 failed `as_u64()`) caused
+    // iOS 27.2 AVConference to reject every RR and kill the video stream at EXACTLY t = 20.0 s!
+    // Sending exact 44-byte `RR (PT=201, LSR/DLSR) + SDES (PT=202, empty CNAME "")` with lossless
+    // `RemoteSSRC` satisfies AVConference's RTCP keepalive watchdog indefinitely.
+    let send_rtcp_rr_xcode = |router_ref: &CdTunnelRouter,
+                              rtcp_p: u16,
+                              ours: u32,
+                              theirs: u32,
+                              ext_seq: u32,
+                              sr_mid: u32,
+                              sr_at: Option<Instant>| {
+        if rtcp_p == 0 || theirs == 0 || ours == 0 {
+            return;
+        }
+        let dlsr = sr_at
+            .map(|t| (t.elapsed().as_secs_f64() * 65536.0).min(u32::MAX as f64) as u32)
+            .unwrap_or(0);
+        let block = ReportBlock {
+            source_ssrc: theirs,
+            fraction_lost: 0,
+            cumulative_lost: 0,
+            highest_seq: ext_seq,
+            jitter: 0,
+            lsr: sr_mid,
+            dlsr,
+        };
+        let pkt = build_rtcp_rr_sdes_remb(ours, block, "", 0);
+        router_ref.send_udp(RECEIVER_VIDEO_PORT, rtcp_p, &pkt);
+        if sr_mid != 0 {
+            RTCP_RR_WITH_LSR_SENT.fetch_add(1, Ordering::SeqCst);
+        }
+        RTCP_BW_FEEDBACK_SENT.fetch_add(1, Ordering::SeqCst);
+    };
+
+    while !stop.load(Ordering::Relaxed) && tunnel_gen_matches(&active_gen) {
+        let cur_mode = tunnel_mode.load(Ordering::Acquire);
+        if cur_mode == TUNNEL_MODE_AIRPLAY_HID {
+            if disp_xpc_opt.is_some() {
+                stop_display_media_stream(&mut disp_xpc_opt, &dev_id_str).await;
+                au.clear();
+                picker = Picker::new();
+                depack = HevcDepacketizer::new();
+                codec_ready = false;
+                last_applied_sps = None;
+                sent_first_key = false;
+                let g_now = active_gen.load(Ordering::Acquire);
+                if g_now != u64::MAX {
+                    crate::mirror::set_hybrid_hid_available(g_now, hid_ready);
+                }
+                crate::diag_log::record("airplay_hid", "zero_teardown_tunnel_reused_from_coredevice");
+            }
+            while udp_rx.try_recv().is_ok() {}
+            if router.stop_pump.load(Ordering::Relaxed) {
+                let g_now = active_gen.load(Ordering::Acquire);
+                if g_now != u64::MAX {
+                    crate::mirror::set_hybrid_hid_available(g_now, false);
+                }
+                return Ok(());
+            }
+            if let Some(ref mut rx_s) = rsd_xpc_opt {
+                if rx_s.drain_incoming_h2_nonblocking().is_err() {
+                    rsd_xpc_opt = None;
+                }
+            }
+            if let Some(ref mut ctrl) = rp_control {
+                if crate::rp_wifi_tls::drain_rp_control_nonblocking(ctrl).is_err() {
+                    let g_now = active_gen.load(Ordering::Acquire);
+                    if g_now != u64::MAX {
+                        crate::mirror::set_hybrid_hid_available(g_now, false);
+                    }
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        if cur_mode == TUNNEL_MODE_RESUME_DISPLAY {
+            tunnel_mode.store(TUNNEL_MODE_DISPLAY, Ordering::SeqCst);
+            while udp_rx.try_recv().is_ok() {}
+            match open_display_media_stream(&router, disp_port).await {
+                Ok((dx, new_dev, new_rtcp, new_ours, new_theirs)) => {
+                    disp_xpc_opt = Some(dx);
+                    dev_id_str = new_dev;
+                    rtcp_port = new_rtcp;
+                    ours_ssrc = new_ours;
+                    theirs_ssrc = new_theirs;
+                    picker = Picker::new();
+                    depack = HevcDepacketizer::new();
+                    au.clear();
+                    codec_ready = false;
+                    last_applied_sps = None;
+                    sent_first_key = false;
+                    fir_seq = 1;
+                    highest_seq = 0;
+                    last_sr_ntp_mid = 0;
+                    last_sr_recv_at = None;
+                    prev_pkt_seq = None;
+                    fu_in_progress = false;
+                    au_in_progress = false;
+                    soft_pli_sent_for_silence = false;
+                    last_pkt_at = Instant::now();
+                    last_any_tunnel_rx_at = Instant::now();
+                    last_rtcp_at = Instant::now();
+                    last_pli_at = Instant::now() - Duration::from_secs(1);
+                    crate::diag_log::record("auto_resume", "zero_teardown_display_resumed_in_place");
+                }
+                Err(e) => {
+                    crate::diag_log::record("auto_resume", &format!("resume_err={e}"));
+                    return Err(e);
+                }
+            }
+        }
+        let cur_gen = active_gen.load(Ordering::Acquire);
+        if cur_gen == u64::MAX {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            continue;
+        }
+        match udp_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok((sport, dport, data)) => {
+                if dport != RECEIVER_VIDEO_PORT {
+                    continue;
+                }
+                if rtcp_port == 0 && sport != 0 {
+                    rtcp_port = sport;
+                }
+                if is_rtcp(&data) {
+                    // Tahap 244 Pilar 2: Any incoming RTCP packet (especially RFC 3550 SR PT=200
+                    // sent every ~1 s on static screens like Apple Notes) proves the tunnel is 100% ALIVE!
+                    last_any_tunnel_rx_at = Instant::now();
+                    // Parse incoming RFC 3550 Sender Report (PT=200) -> extract LSR and echo
+                    // exact Xcode 44-byte RR (LSR + DLSR ≈ 0) + empty-CNAME SDES immediately!
+                    if let Some((sr_ssrc, ntp_mid)) = parse_rtcp_sender_report(&data) {
+                        last_sr_ntp_mid = ntp_mid;
+                        last_sr_recv_at = Some(Instant::now());
+                        if sport != 0 && rtcp_port == 0 {
+                            rtcp_port = sport;
+                        }
+                        if theirs_ssrc == 0 && sr_ssrc != 0 {
+                            theirs_ssrc = sr_ssrc;
+                        }
+                        rtcp_sr_count = rtcp_sr_count.saturating_add(1);
+                        RTCP_SR_RECEIVED.fetch_add(1, Ordering::SeqCst);
+                        let media = picker.main.unwrap_or(theirs_ssrc);
+                        send_rtcp_rr_xcode(
+                            &router,
+                            rtcp_port,
+                            ours_ssrc,
+                            media,
+                            highest_seq,
+                            last_sr_ntp_mid,
+                            last_sr_recv_at,
+                        );
+                        last_rtcp_at = Instant::now();
+                    }
+                    continue;
+                }
+                let Some(pkt) = RtpPacket::parse(&data) else {
+                    continue;
+                };
+                last_pkt_at = Instant::now();
+                last_any_tunnel_rx_at = Instant::now();
+                // Tahap 255 Pilar 2: Absolute `gate_only` isolation! If any RTP video packet arrives
+                // while running as a Hybrid HID gate, perform silent drain-only - NEVER request PLI,
+                // NEVER update CodecHeader (would overwrite AirPlay `avc1` -> `hev1`!), and NEVER
+                // push frames into `LIVE_BROADCAST`.
+                if gate_only {
+                    continue;
+                }
+                soft_pli_sent_for_silence = false;
+                if theirs_ssrc == 0 {
+                    theirs_ssrc = pkt.ssrc;
+                }
+                if picker.main == Some(pkt.ssrc) {
+                    highest_seq = extend_seq(highest_seq, pkt.sequence_number);
+                    if let Some(prev_s) = prev_pkt_seq {
+                        let forward_gap = pkt.sequence_number.wrapping_sub(prev_s);
+                        // Record non-PII RTP sequence gap; request PLI ONLY if an in-flight FU/AU
+                        // assembly was actually interrupted or >=3 packets were lost (1.5s cooldown)
+                        // so benign 2-step gaps never spike IDR keyframes & crush Wi-Fi ABR QP!
+                        if forward_gap > 1 && forward_gap < 500 {
+                            crate::mirror::record_hevc_rtp_seq_gap();
+                            if (fu_in_progress || au_in_progress || forward_gap >= 3)
+                                && last_gap_pli_at.elapsed() >= Duration::from_millis(800)
+                            {
+                                fu_in_progress = false;
+                                last_gap_pli_at = Instant::now();
+                                crate::mirror::request_live_pli();
+                            }
+                        }
+                    }
+                    prev_pkt_seq = Some(pkt.sequence_number);
+                }
+                let held = (
+                    pkt.sequence_number,
+                    pkt.timestamp,
+                    pkt.payload.to_vec(),
+                    pkt.marker,
+                );
+                let Some((fresh, packets)) = picker.push(pkt.ssrc, held) else {
+                    continue;
+                };
+                if fresh {
+                    depack = HevcDepacketizer::new();
+                    au.clear();
+                    fu_in_progress = false;
+                    au_in_progress = false;
+                    theirs_ssrc = pkt.ssrc;
+                }
+
+                for (seq, ts, payload, marker) in packets {
+                    if payload.len() >= 3 && ((payload[0] >> 1) & 0x3F) == 49 {
+                        let fu_hdr = payload[2];
+                        if (fu_hdr & 0x80) != 0 {
+                            fu_in_progress = true;
+                        } else if (fu_hdr & 0x40) != 0 {
+                            fu_in_progress = false;
+                        }
+                    }
+                    depack.push_rtp(seq, ts, &payload);
+                    let chunk = depack.take_output();
+                    if !chunk.is_empty() {
+                        au.extend_from_slice(&chunk);
+                    }
+                    if marker {
+                        fu_in_progress = false;
+                        au_in_progress = false;
+                    } else {
+                        au_in_progress = true;
+                    }
+                    if marker && !au.is_empty() {
+                        let complete_au = std::mem::take(&mut au);
+                        let sps_changed = depack.sps.as_deref() != last_applied_sps.as_deref();
+                        if !codec_ready || sps_changed {
+                            if let (Some(vps), Some(sps), Some(pps)) =
+                                (depack.vps.as_deref(), depack.sps.as_deref(), depack.pps.as_deref())
+                            {
+                                let codec_str = hevc_codec_string_from_sps(sps)
+                                    .unwrap_or_else(|| "hev1.1.6.L150.B0".to_string());
+                                let hvcc = build_hvcc_record(vps, sps, pps);
+                                let (cw, ch, trim) = parse_hevc_sps_dimensions_and_trim(sps)
+                                    .unwrap_or((1216, 2656, FrameTrim::zero()));
+                                crate::mirror::update_live_codec_from_sps_with_trim(
+                                    cur_gen,
+                                    &codec_str,
+                                    hvcc.as_deref(),
+                                    cw,
+                                    ch,
+                                    Some(trim),
+                                );
+                                last_applied_sps = Some(sps.to_vec());
+                                codec_ready = true;
+                            }
+                        }
+
+                        let nalus = split_annexb_nalus(&complete_au);
+                        let has_key = nalus.iter().any(|n| {
+                            !n.is_empty() && matches!((n[0] >> 1) & 0x3F, 16..=21)
+                        });
+                        // Ensure every HEVC keyframe carries inline VPS/SPS/PPS so a freshly flushed
+                        // hardware MFT decodes recovery keyframes immediately on the first try.
+                        let complete_au = if has_key {
+                            let has_vps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 32);
+                            let has_sps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 33);
+                            let has_pps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 34);
+                            if !(has_vps && has_sps && has_pps) {
+                                if let (Some(vps), Some(sps), Some(pps)) = (
+                                    depack.vps.as_deref(),
+                                    depack.sps.as_deref(),
+                                    depack.pps.as_deref(),
+                                ) {
+                                    let mut prefixed = Vec::with_capacity(
+                                        12 + vps.len() + sps.len() + pps.len() + complete_au.len(),
+                                    );
+                                    if !has_vps {
+                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                                        prefixed.extend_from_slice(vps);
+                                    }
+                                    if !has_sps {
+                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                                        prefixed.extend_from_slice(sps);
+                                    }
+                                    if !has_pps {
+                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
+                                        prefixed.extend_from_slice(pps);
+                                    }
+                                    prefixed.extend_from_slice(&complete_au);
+                                    prefixed
+                                } else {
+                                    complete_au
+                                }
+                            } else {
+                                complete_au
+                            }
+                        } else {
+                            complete_au
+                        };
+                        if codec_ready && (sent_first_key || has_key) {
+                            if !sent_first_key {
+                                set_last_disconnect_reason(None);
+                                // Tahap 249 Pilar 2: On Wi-Fi cold-start first IDR, immediately send 1x exact
+                                // 44-byte Xcode RTCP RR+SDES (ZERO REMB/RCTL) so AVConference ramps cleanly.
+                                if is_wifi_transport && rtcp_port != 0 {
+                                    let media = picker.main.unwrap_or(theirs_ssrc);
+                                    send_rtcp_rr_xcode(
+                                        &router,
+                                        rtcp_port,
+                                        ours_ssrc,
+                                        media,
+                                        highest_seq,
+                                        last_sr_ntp_mid,
+                                        last_sr_recv_at,
+                                    );
+                                    last_rtcp_at = Instant::now();
+                                }
+                            }
+                            sent_first_key = true;
+                            video_frames_count = video_frames_count.saturating_add(1);
+                            if !gate_only {
+                                crate::mirror::global_on_physical_video_frame_for_gen(
+                                    cur_gen,
+                                    complete_au,
+                                    has_key,
+                                );
+                            }
+                            if has_key {
+                                crate::mirror::clear_live_pli_request();
+                            }
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                crate::rp_wifi_tls::mark_wifi_session_ended();
+                if stop.load(Ordering::Relaxed) || !tunnel_gen_matches(&active_gen) {
+                    return Ok(());
+                }
+                let cause = router
+                    .exit_reason()
+                    .unwrap_or_else(|| "CDTunnel router disconnected unexpectedly".to_string());
+                let disc_cat = if is_wifi_transport { "wifi_stream" } else { "usb_stream" };
+                crate::diag_log::record(
+                    disc_cat,
+                    &format!(
+                        "tunnel_disconnected cause={cause} frames={video_frames_count} rtcp={rtcp_sr_count} elapsed_ms={}",
+                        stream_started_at.elapsed().as_millis()
+                    ),
+                );
+                set_last_disconnect_reason(Some(cause.clone()));
+                return Err(cause);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        // Tahap 243 Pilar 1 (1:1 ZenLink Parity): Passive drain-only every <= 80 ms on display_xpc,
+        // rsd_xpc, and RPPairing control TCP to answer every iOS TCP ACK / HTTP/2 PING ACK /
+        // WINDOW_UPDATE without sending unsolicited PINGs that upset iOS 27.2 DisplayService!
+        if last_ctrl_drain_at.elapsed() >= Duration::from_millis(80) {
+            last_ctrl_drain_at = Instant::now();
+            if let Some(ref mut dx) = disp_xpc_opt {
+                if dx.drain_incoming_h2_nonblocking().is_err() {
+                    disp_xpc_opt = None;
+                }
+            }
+            if let Some(ref mut rx_s) = rsd_xpc_opt {
+                if rx_s.drain_incoming_h2_nonblocking().is_err() {
+                    rsd_xpc_opt = None;
+                }
+            }
+            if let Some(ref mut ctrl) = rp_control {
+                let _ = crate::rp_wifi_tls::drain_rp_control_nonblocking(ctrl);
+            }
+        }
+
+        // Tahap 243: Exact 44-byte Xcode RTCP RR (LSR/DLSR, 0% loss) + empty-CNAME SDES every 1000 ms
+        // (matching `screen_stream.py` 1:1 - zero unnegotiated REMB/RCTL packets!).
+        if rtcp_port > 0 && last_rtcp_at.elapsed() >= Duration::from_millis(1000) {
+            last_rtcp_at = Instant::now();
+            let media = picker.main.unwrap_or(theirs_ssrc);
+            send_rtcp_rr_xcode(
+                &router,
+                rtcp_port,
+                ours_ssrc,
+                media,
+                highest_seq,
+                last_sr_ntp_mid,
+                last_sr_recv_at,
+            );
+        }
+
+        // Tahap 244 Pilar 2 - RTCP SR Liveness Guard for Static Screens (e.g. Apple Notes):
+        // Separate RTP video silence (normal when iOS H.265 VFR pauses on a static screen while
+        // RTCP SR keeps arriving every ~1 s) from true total tunnel silence (RTP + RTCP SR dead >= 12 s).
+        let last_hid_ms = LAST_HID_TX_EPOCH_MS.load(Ordering::Relaxed);
+        let since_last_hid = if last_hid_ms > 0 {
+            Some(Duration::from_millis(
+                now_epoch_ms_u64().saturating_sub(last_hid_ms),
+            ))
+        } else {
+            None
+        };
+        let liveness = evaluate_stream_liveness_for_mode(
+            last_pkt_at.elapsed(),
+            last_any_tunnel_rx_at.elapsed(),
+            since_last_hid,
+            crate::hid::is_device_intentionally_locked(),
+            sent_first_key,
+            soft_pli_sent_for_silence,
+            gate_only,
+        );
+        let need_soft_recovery_pli = liveness == StreamLivenessAction::SendSoftPli;
+
+        // Tahap 241/244: Match ZenLink clean PLI policy - send PLI ONLY at startup (!sent_first_key),
+        // genuine loss/rotation/wake request, or post-HID silent refresh (never unsolicited periodic PLI!).
+        // In Hybrid `gate_only` mode (iOS 17.4–26.x), DisplayService carries 0 video frames so skip PLI.
+        let urgent_cooldown = if sent_first_key {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(200)
+        };
+        let need_urgent = !gate_only
+            && (((!sent_first_key || crate::mirror::is_live_pli_requested())
+                && last_pli_at.elapsed() >= urgent_cooldown)
+                || need_soft_recovery_pli);
+        if rtcp_port > 0 && theirs_ssrc != 0 && need_urgent {
+            if need_soft_recovery_pli {
+                soft_pli_sent_for_silence = true;
+            }
+            last_pli_at = Instant::now();
+            crate::mirror::clear_live_pli_request();
+            crate::mirror::record_live_pli_sent();
+            let media = picker.main.unwrap_or(theirs_ssrc);
+            let dlsr = last_sr_recv_at
+                .map(|t| (t.elapsed().as_secs_f64() * 65536.0).min(u32::MAX as f64) as u32)
+                .unwrap_or(0);
+            let block = ReportBlock {
+                source_ssrc: media,
+                fraction_lost: 0,
+                cumulative_lost: 0,
+                highest_seq,
+                jitter: 0,
+                lsr: last_sr_ntp_mid,
+                dlsr,
+            };
+            let pli = build_keyframe_request(ours_ssrc, "", media, &[block], fir_seq);
+            fir_seq = fir_seq.wrapping_add(1);
+            router.send_udp(RECEIVER_VIDEO_PORT, rtcp_port, &pli);
+        }
+
+        if liveness == StreamLivenessAction::HardReconnect {
+            crate::rp_wifi_tls::mark_wifi_session_ended();
+            let reason = if let Some(cause) = router.exit_reason() {
+                format!("Tunnel RX silence 12s ({cause})")
+            } else {
+                "Koneksi tunnel iPhone terhenti selama 12 detik (tidak ada RTP/RTCP).".to_string()
+            };
+            let disc_cat = if is_wifi_transport { "wifi_stream" } else { "usb_stream" };
+            crate::diag_log::record(
+                disc_cat,
+                &format!(
+                    "rx_silence_12s cause={reason} frames={video_frames_count} rtcp={rtcp_sr_count} elapsed_ms={}",
+                    stream_started_at.elapsed().as_millis()
+                ),
+            );
+            set_last_disconnect_reason(Some(reason.clone()));
+            return Err(reason);
+        }
+    }
+
+    // Tahap 250 Pilar 2: Gracefully stop CoreDevice DisplayService with bounded <= 120 ms best-effort
+    // timeout (non-blocking) and explicitly drop XPC, RPPairing control TCP, and CDTunnel router so
+    // `remoted`/`dtremotedisplayd` release the session immediately for fast back-to-back reconnects.
+    stop_display_media_stream(&mut disp_xpc_opt, &dev_id_str).await;
+    drop(rsd_xpc_opt);
+    drop(rp_control);
+    drop(router);
+    crate::rp_wifi_tls::mark_wifi_session_ended();
+    Ok(())
+}
+
+async fn open_display_media_stream(
+    router: &Arc<CdTunnelRouter>,
+    disp_port: u16,
+) -> Result<(XpcH2Session, String, u16, u32, u32), String> {
+    let mut disp_xpc = XpcH2Session::open(router, disp_port).await?;
     let (_, dev_id_str) = new_random_uuid_bytes_and_str();
     let (_, inv_id_str) = new_random_uuid_bytes_and_str();
     let (_, call_uuid_str) = new_random_uuid_bytes_and_str();
@@ -6909,501 +7707,15 @@ async fn run_physical_tunnel_display_async(
             .dict_get("userInfo")
             .and_then(|u| u.dict_get("NSLocalizedDescription"))
             .and_then(XpcVal::as_str)
-            .unwrap_or("DisplayService startmediastream ditolak perangkat");
+            .unwrap_or("DisplayService startmediastream was rejected by the device");
         return Err(translate_coredevice_display_error(code, msg));
     }
-
-    let (mut rtcp_port, ours_ssrc, mut theirs_ssrc) =
+    let (rtcp_port, ours_ssrc, theirs_ssrc) =
         extract_rtcp_from_xpc_answer_with_default(&ans, offer_session_id);
+    Ok((disp_xpc, dev_id_str, rtcp_port, ours_ssrc, theirs_ssrc))
+}
 
-    let (hid_tx, hid_rx) = mpsc::channel::<PhysicalHidEnvelope>();
-    if let Ok(mut g) = hid_tx_slot().lock() {
-        *g = Some(hid_tx);
-    }
-    let hid_ready = indigo_port > 0 || uhid_port > 0;
-    PHYSICAL_HID_ACTIVE.store(hid_ready, Ordering::SeqCst);
-    if gate_only {
-        crate::mirror::set_hybrid_hid_available(session_gen, hid_ready);
-    }
-    let _hid_guard = HidSlotGuard;
-    if hid_ready {
-        spawn_physical_hid_worker(
-            router.clone(),
-            indigo_port,
-            uhid_port,
-            session_gen,
-            stop.clone(),
-            hid_rx,
-        );
-    }
-    let _pb_guard = PasteboardSlotGuard;
-    crate::diag_log::record("pasteboard", &format!("port={pasteboard_port}"));
-    if pasteboard_port > 0 {
-        let (pb_tx, pb_rx) = mpsc::channel::<PasteboardEnvelope>();
-        if let Ok(mut g) = pb_tx_slot().lock() {
-            *g = Some(pb_tx);
-        }
-        PHYSICAL_PASTEBOARD_ACTIVE.store(true, Ordering::SeqCst);
-        spawn_physical_pasteboard_worker(
-            router.clone(),
-            pasteboard_port,
-            session_gen,
-            stop.clone(),
-            pb_rx,
-        );
-    }
-    let _fx_guard = FileXferSlotGuard;
-    crate::diag_log::record(
-        "file_xfer",
-        &format!(
-            "inst={} ha={} afc={}",
-            ports.inst_proxy, ports.house_arrest, ports.afc
-        ),
-    );
-    if ports.house_arrest > 0 || ports.afc > 0 {
-        let (fx_tx, fx_rx) = mpsc::channel::<FileXferRequest>();
-        if let Ok(mut g) = file_xfer_tx_slot().lock() {
-            *g = Some(fx_tx);
-        }
-        PHYSICAL_FILE_XFER_ACTIVE.store(true, Ordering::SeqCst);
-        spawn_physical_file_xfer_worker(
-            router.clone(),
-            ports.inst_proxy,
-            ports.house_arrest,
-            ports.afc,
-            session_gen,
-            stop.clone(),
-            fx_rx,
-        );
-    }
-
-    if !gate_only {
-        crate::mirror::update_stage_status(
-            session_gen,
-            4,
-            "Mulai stream",
-            &format!(
-                "Menerima stream video H.265/HEVC (RTCP port={rtcp_port}, ours=0x{ours_ssrc:08x}, theirs=0x{theirs_ssrc:08x})..."
-            ),
-        );
-    }
-
-    let mut picker = Picker::new();
-    let mut depack = HevcDepacketizer::new();
-    let mut au = Vec::new();
-    let mut codec_ready = false;
-    let mut last_applied_sps: Option<Vec<u8>> = None;
-    let mut sent_first_key = false;
-    let mut fir_seq = 1u8;
-    let mut highest_seq = 0u32;
-    let mut last_sr_ntp_mid = 0u32;
-    let mut last_sr_recv_at: Option<Instant> = None;
-    let mut last_pkt_at = Instant::now();
-    let mut last_any_tunnel_rx_at = Instant::now();
-    let mut last_rtcp_at = Instant::now();
-    let mut last_pli_at = Instant::now() - Duration::from_secs(1);
-    let mut last_ctrl_drain_at = Instant::now();
-    let mut soft_pli_sent_for_silence = false;
-    let mut disp_xpc_opt = Some(disp_xpc);
-    let mut rsd_xpc_opt = Some(rsd_xpc);
-    let mut prev_pkt_seq: Option<u16> = None;
-    let mut fu_in_progress = false;
-    let mut au_in_progress = false;
-    let mut last_gap_pli_at = Instant::now() - Duration::from_secs(5);
-    let stream_started_at = Instant::now();
-    let mut video_frames_count: u64 = 0;
-    let mut rtcp_sr_count: u64 = 0;
-
-    // Tahap 243 ROOT-CAUSE FIX (Xcode / Golden v4.0.0 Byte-Exact RTCP RR + Empty-CNAME SDES):
-    // Apple AVConference enables `RTCPTimeoutEnabled=True, RTCPTimeoutInterval=20s` and negotiates
-    // `allowRTCPFB=0`. Previously, appending unnegotiated Google REMB (`PT=206 FMT=15`) and/or a
-    // mismatched fallback `ours_ssrc` (`0x41424344` when negative Int64 failed `as_u64()`) caused
-    // iOS 27.2 AVConference to reject every RR and kill the video stream at EXACTLY t = 20.0 s!
-    // Sending exact 44-byte `RR (PT=201, LSR/DLSR) + SDES (PT=202, empty CNAME "")` with lossless
-    // `RemoteSSRC` satisfies AVConference's RTCP keepalive watchdog indefinitely.
-    let send_rtcp_rr_xcode = |router_ref: &CdTunnelRouter,
-                              rtcp_p: u16,
-                              ours: u32,
-                              theirs: u32,
-                              ext_seq: u32,
-                              sr_mid: u32,
-                              sr_at: Option<Instant>| {
-        if rtcp_p == 0 || theirs == 0 || ours == 0 {
-            return;
-        }
-        let dlsr = sr_at
-            .map(|t| (t.elapsed().as_secs_f64() * 65536.0).min(u32::MAX as f64) as u32)
-            .unwrap_or(0);
-        let block = ReportBlock {
-            source_ssrc: theirs,
-            fraction_lost: 0,
-            cumulative_lost: 0,
-            highest_seq: ext_seq,
-            jitter: 0,
-            lsr: sr_mid,
-            dlsr,
-        };
-        let pkt = build_rtcp_rr_sdes_remb(ours, block, "", 0);
-        router_ref.send_udp(RECEIVER_VIDEO_PORT, rtcp_p, &pkt);
-        if sr_mid != 0 {
-            RTCP_RR_WITH_LSR_SENT.fetch_add(1, Ordering::SeqCst);
-        }
-        RTCP_BW_FEEDBACK_SENT.fetch_add(1, Ordering::SeqCst);
-    };
-
-    while !stop.load(Ordering::Relaxed) && crate::mirror::current_live_session_gen() == session_gen {
-        match udp_rx.recv_timeout(Duration::from_millis(80)) {
-            Ok((sport, dport, data)) => {
-                if dport != RECEIVER_VIDEO_PORT {
-                    continue;
-                }
-                if rtcp_port == 0 && sport != 0 {
-                    rtcp_port = sport;
-                }
-                if is_rtcp(&data) {
-                    // Tahap 244 Pilar 2: Any incoming RTCP packet (especially RFC 3550 SR PT=200
-                    // sent every ~1 s on static screens like Apple Notes) proves the tunnel is 100% ALIVE!
-                    last_any_tunnel_rx_at = Instant::now();
-                    // Parse incoming RFC 3550 Sender Report (PT=200) -> extract LSR and echo
-                    // exact Xcode 44-byte RR (LSR + DLSR ≈ 0) + empty-CNAME SDES immediately!
-                    if let Some((sr_ssrc, ntp_mid)) = parse_rtcp_sender_report(&data) {
-                        last_sr_ntp_mid = ntp_mid;
-                        last_sr_recv_at = Some(Instant::now());
-                        if sport != 0 && rtcp_port == 0 {
-                            rtcp_port = sport;
-                        }
-                        if theirs_ssrc == 0 && sr_ssrc != 0 {
-                            theirs_ssrc = sr_ssrc;
-                        }
-                        rtcp_sr_count = rtcp_sr_count.saturating_add(1);
-                        RTCP_SR_RECEIVED.fetch_add(1, Ordering::SeqCst);
-                        let media = picker.main.unwrap_or(theirs_ssrc);
-                        send_rtcp_rr_xcode(
-                            &router,
-                            rtcp_port,
-                            ours_ssrc,
-                            media,
-                            highest_seq,
-                            last_sr_ntp_mid,
-                            last_sr_recv_at,
-                        );
-                        last_rtcp_at = Instant::now();
-                    }
-                    continue;
-                }
-                let Some(pkt) = RtpPacket::parse(&data) else {
-                    continue;
-                };
-                last_pkt_at = Instant::now();
-                last_any_tunnel_rx_at = Instant::now();
-                // Tahap 255 Pilar 2: Absolute `gate_only` isolation! If any RTP video packet arrives
-                // while running as a Hybrid HID gate, perform silent drain-only — NEVER request PLI,
-                // NEVER update CodecHeader (would overwrite AirPlay `avc1` -> `hev1`!), and NEVER
-                // push frames into `LIVE_BROADCAST`.
-                if gate_only {
-                    continue;
-                }
-                soft_pli_sent_for_silence = false;
-                if theirs_ssrc == 0 {
-                    theirs_ssrc = pkt.ssrc;
-                }
-                if picker.main == Some(pkt.ssrc) {
-                    highest_seq = extend_seq(highest_seq, pkt.sequence_number);
-                    if let Some(prev_s) = prev_pkt_seq {
-                        let forward_gap = pkt.sequence_number.wrapping_sub(prev_s);
-                        // Record non-PII RTP sequence gap; request PLI ONLY if an in-flight FU/AU
-                        // assembly was actually interrupted or >=3 packets were lost (1.5s cooldown)
-                        // so benign 2-step gaps never spike IDR keyframes & crush Wi-Fi ABR QP!
-                        if forward_gap > 1 && forward_gap < 500 {
-                            crate::mirror::record_hevc_rtp_seq_gap();
-                            if (fu_in_progress || au_in_progress || forward_gap >= 3)
-                                && last_gap_pli_at.elapsed() >= Duration::from_millis(800)
-                            {
-                                fu_in_progress = false;
-                                last_gap_pli_at = Instant::now();
-                                crate::mirror::request_live_pli();
-                            }
-                        }
-                    }
-                    prev_pkt_seq = Some(pkt.sequence_number);
-                }
-                let held = (
-                    pkt.sequence_number,
-                    pkt.timestamp,
-                    pkt.payload.to_vec(),
-                    pkt.marker,
-                );
-                let Some((fresh, packets)) = picker.push(pkt.ssrc, held) else {
-                    continue;
-                };
-                if fresh {
-                    depack = HevcDepacketizer::new();
-                    au.clear();
-                    fu_in_progress = false;
-                    au_in_progress = false;
-                    theirs_ssrc = pkt.ssrc;
-                }
-
-                for (seq, ts, payload, marker) in packets {
-                    if payload.len() >= 3 && ((payload[0] >> 1) & 0x3F) == 49 {
-                        let fu_hdr = payload[2];
-                        if (fu_hdr & 0x80) != 0 {
-                            fu_in_progress = true;
-                        } else if (fu_hdr & 0x40) != 0 {
-                            fu_in_progress = false;
-                        }
-                    }
-                    depack.push_rtp(seq, ts, &payload);
-                    let chunk = depack.take_output();
-                    if !chunk.is_empty() {
-                        au.extend_from_slice(&chunk);
-                    }
-                    if marker {
-                        fu_in_progress = false;
-                        au_in_progress = false;
-                    } else {
-                        au_in_progress = true;
-                    }
-                    if marker && !au.is_empty() {
-                        let complete_au = std::mem::take(&mut au);
-                        let sps_changed = depack.sps.as_deref() != last_applied_sps.as_deref();
-                        if !codec_ready || sps_changed {
-                            if let (Some(vps), Some(sps), Some(pps)) =
-                                (depack.vps.as_deref(), depack.sps.as_deref(), depack.pps.as_deref())
-                            {
-                                let codec_str = hevc_codec_string_from_sps(sps)
-                                    .unwrap_or_else(|| "hev1.1.6.L150.B0".to_string());
-                                let hvcc = build_hvcc_record(vps, sps, pps);
-                                let (cw, ch, trim) = parse_hevc_sps_dimensions_and_trim(sps)
-                                    .unwrap_or((1216, 2656, FrameTrim::zero()));
-                                crate::mirror::update_live_codec_from_sps_with_trim(
-                                    session_gen,
-                                    &codec_str,
-                                    hvcc.as_deref(),
-                                    cw,
-                                    ch,
-                                    Some(trim),
-                                );
-                                last_applied_sps = Some(sps.to_vec());
-                                codec_ready = true;
-                            }
-                        }
-
-                        let nalus = split_annexb_nalus(&complete_au);
-                        let has_key = nalus.iter().any(|n| {
-                            !n.is_empty() && matches!((n[0] >> 1) & 0x3F, 16..=21)
-                        });
-                        // Ensure every HEVC keyframe carries inline VPS/SPS/PPS so a freshly flushed
-                        // hardware MFT decodes recovery keyframes immediately on the first try.
-                        let complete_au = if has_key {
-                            let has_vps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 32);
-                            let has_sps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 33);
-                            let has_pps = nalus.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 34);
-                            if !(has_vps && has_sps && has_pps) {
-                                if let (Some(vps), Some(sps), Some(pps)) = (
-                                    depack.vps.as_deref(),
-                                    depack.sps.as_deref(),
-                                    depack.pps.as_deref(),
-                                ) {
-                                    let mut prefixed = Vec::with_capacity(
-                                        12 + vps.len() + sps.len() + pps.len() + complete_au.len(),
-                                    );
-                                    if !has_vps {
-                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
-                                        prefixed.extend_from_slice(vps);
-                                    }
-                                    if !has_sps {
-                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
-                                        prefixed.extend_from_slice(sps);
-                                    }
-                                    if !has_pps {
-                                        prefixed.extend_from_slice(&[0, 0, 0, 1]);
-                                        prefixed.extend_from_slice(pps);
-                                    }
-                                    prefixed.extend_from_slice(&complete_au);
-                                    prefixed
-                                } else {
-                                    complete_au
-                                }
-                            } else {
-                                complete_au
-                            }
-                        } else {
-                            complete_au
-                        };
-                        if codec_ready && (sent_first_key || has_key) {
-                            if !sent_first_key {
-                                set_last_disconnect_reason(None);
-                                // Tahap 249 Pilar 2: On Wi-Fi cold-start first IDR, immediately send 1x exact
-                                // 44-byte Xcode RTCP RR+SDES (ZERO REMB/RCTL) so AVConference ramps cleanly.
-                                if is_wifi_transport && rtcp_port != 0 {
-                                    let media = picker.main.unwrap_or(theirs_ssrc);
-                                    send_rtcp_rr_xcode(
-                                        &router,
-                                        rtcp_port,
-                                        ours_ssrc,
-                                        media,
-                                        highest_seq,
-                                        last_sr_ntp_mid,
-                                        last_sr_recv_at,
-                                    );
-                                    last_rtcp_at = Instant::now();
-                                }
-                            }
-                            sent_first_key = true;
-                            video_frames_count = video_frames_count.saturating_add(1);
-                            if !gate_only {
-                                crate::mirror::global_on_physical_video_frame(complete_au, has_key);
-                            }
-                            if has_key {
-                                crate::mirror::clear_live_pli_request();
-                            }
-                        }
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                crate::rp_wifi_tls::mark_wifi_session_ended();
-                if stop.load(Ordering::Relaxed)
-                    || crate::mirror::current_live_session_gen() != session_gen
-                {
-                    return Ok(());
-                }
-                let cause = router
-                    .exit_reason()
-                    .unwrap_or_else(|| "CDTunnel router disconnected unexpectedly".to_string());
-                let disc_cat = if is_wifi_transport { "wifi_stream" } else { "usb_stream" };
-                crate::diag_log::record(
-                    disc_cat,
-                    &format!(
-                        "tunnel_disconnected cause={cause} frames={video_frames_count} rtcp={rtcp_sr_count} elapsed_ms={}",
-                        stream_started_at.elapsed().as_millis()
-                    ),
-                );
-                set_last_disconnect_reason(Some(cause.clone()));
-                return Err(cause);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
-        // Tahap 243 Pilar 1 (1:1 ZenLink Parity): Passive drain-only every <= 80 ms on display_xpc,
-        // rsd_xpc, and RPPairing control TCP to answer every iOS TCP ACK / HTTP/2 PING ACK /
-        // WINDOW_UPDATE without sending unsolicited PINGs that upset iOS 27.2 DisplayService!
-        if last_ctrl_drain_at.elapsed() >= Duration::from_millis(80) {
-            last_ctrl_drain_at = Instant::now();
-            if let Some(ref mut dx) = disp_xpc_opt {
-                if dx.drain_incoming_h2_nonblocking().is_err() {
-                    disp_xpc_opt = None;
-                }
-            }
-            if let Some(ref mut rx_s) = rsd_xpc_opt {
-                if rx_s.drain_incoming_h2_nonblocking().is_err() {
-                    rsd_xpc_opt = None;
-                }
-            }
-            if let Some(ref mut ctrl) = rp_control {
-                let _ = crate::rp_wifi_tls::drain_rp_control_nonblocking(ctrl);
-            }
-        }
-
-        // Tahap 243: Exact 44-byte Xcode RTCP RR (LSR/DLSR, 0% loss) + empty-CNAME SDES every 1000 ms
-        // (matching `screen_stream.py` 1:1 — zero unnegotiated REMB/RCTL packets!).
-        if rtcp_port > 0 && last_rtcp_at.elapsed() >= Duration::from_millis(1000) {
-            last_rtcp_at = Instant::now();
-            let media = picker.main.unwrap_or(theirs_ssrc);
-            send_rtcp_rr_xcode(
-                &router,
-                rtcp_port,
-                ours_ssrc,
-                media,
-                highest_seq,
-                last_sr_ntp_mid,
-                last_sr_recv_at,
-            );
-        }
-
-        // Tahap 244 Pilar 2 — RTCP SR Liveness Guard for Static Screens (e.g. Apple Notes):
-        // Separate RTP video silence (normal when iOS H.265 VFR pauses on a static screen while
-        // RTCP SR keeps arriving every ~1 s) from true total tunnel silence (RTP + RTCP SR dead >= 12 s).
-        let last_hid_ms = LAST_HID_TX_EPOCH_MS.load(Ordering::Relaxed);
-        let since_last_hid = if last_hid_ms > 0 {
-            Some(Duration::from_millis(
-                now_epoch_ms_u64().saturating_sub(last_hid_ms),
-            ))
-        } else {
-            None
-        };
-        let liveness = evaluate_stream_liveness_for_mode(
-            last_pkt_at.elapsed(),
-            last_any_tunnel_rx_at.elapsed(),
-            since_last_hid,
-            crate::hid::is_device_intentionally_locked(),
-            sent_first_key,
-            soft_pli_sent_for_silence,
-            gate_only,
-        );
-        let need_soft_recovery_pli = liveness == StreamLivenessAction::SendSoftPli;
-
-        // Tahap 241/244: Match ZenLink clean PLI policy — send PLI ONLY at startup (!sent_first_key),
-        // genuine loss/rotation/wake request, or post-HID silent refresh (never unsolicited periodic PLI!).
-        // In Hybrid `gate_only` mode (iOS 17.4–26.x), DisplayService carries 0 video frames so skip PLI.
-        let urgent_cooldown = if sent_first_key {
-            Duration::from_millis(450)
-        } else {
-            Duration::from_millis(200)
-        };
-        let need_urgent = !gate_only
-            && (((!sent_first_key || crate::mirror::is_live_pli_requested())
-                && last_pli_at.elapsed() >= urgent_cooldown)
-                || need_soft_recovery_pli);
-        if rtcp_port > 0 && theirs_ssrc != 0 && need_urgent {
-            if need_soft_recovery_pli {
-                soft_pli_sent_for_silence = true;
-            }
-            last_pli_at = Instant::now();
-            crate::mirror::clear_live_pli_request();
-            crate::mirror::record_live_pli_sent();
-            let media = picker.main.unwrap_or(theirs_ssrc);
-            let dlsr = last_sr_recv_at
-                .map(|t| (t.elapsed().as_secs_f64() * 65536.0).min(u32::MAX as f64) as u32)
-                .unwrap_or(0);
-            let block = ReportBlock {
-                source_ssrc: media,
-                fraction_lost: 0,
-                cumulative_lost: 0,
-                highest_seq,
-                jitter: 0,
-                lsr: last_sr_ntp_mid,
-                dlsr,
-            };
-            let pli = build_keyframe_request(ours_ssrc, "", media, &[block], fir_seq);
-            fir_seq = fir_seq.wrapping_add(1);
-            router.send_udp(RECEIVER_VIDEO_PORT, rtcp_port, &pli);
-        }
-
-        if liveness == StreamLivenessAction::HardReconnect {
-            crate::rp_wifi_tls::mark_wifi_session_ended();
-            let reason = if let Some(cause) = router.exit_reason() {
-                format!("Tunnel RX silence 12s ({cause})")
-            } else {
-                "Koneksi tunnel iPhone terhenti selama 12 detik (tidak ada RTP/RTCP).".to_string()
-            };
-            let disc_cat = if is_wifi_transport { "wifi_stream" } else { "usb_stream" };
-            crate::diag_log::record(
-                disc_cat,
-                &format!(
-                    "rx_silence_12s cause={reason} frames={video_frames_count} rtcp={rtcp_sr_count} elapsed_ms={}",
-                    stream_started_at.elapsed().as_millis()
-                ),
-            );
-            set_last_disconnect_reason(Some(reason.clone()));
-            return Err(reason);
-        }
-    }
-
-    // Tahap 250 Pilar 2: Gracefully stop CoreDevice DisplayService with bounded <= 120 ms best-effort
-    // timeout (non-blocking) and explicitly drop XPC, RPPairing control TCP, and CDTunnel router so
-    // `remoted`/`dtremotedisplayd` release the session immediately for fast back-to-back reconnects.
+async fn stop_display_media_stream(disp_xpc_opt: &mut Option<XpcH2Session>, dev_id_str: &str) {
     if let Some(mut disp_xpc) = disp_xpc_opt.take() {
         let (_, stop_inv) = new_random_uuid_bytes_and_str();
         let stop_req = XpcVal::Dict(vec![
@@ -7422,7 +7734,7 @@ async fn run_physical_tunnel_display_async(
                     ("stringValue".into(), XpcVal::Str("629.3".into())),
                 ]),
             ),
-            ("CoreDevice.deviceIdentifier".into(), XpcVal::Str(dev_id_str)),
+            ("CoreDevice.deviceIdentifier".into(), XpcVal::Str(dev_id_str.to_string())),
             (
                 "CoreDevice.featureIdentifier".into(),
                 XpcVal::Str("com.apple.coredevice.feature.stopmediastream".into()),
@@ -7442,11 +7754,6 @@ async fn run_physical_tunnel_display_async(
         let _ = tokio::time::timeout(Duration::from_millis(120), disp_xpc.rpc(&stop_req, true)).await;
         drop(disp_xpc);
     }
-    drop(rsd_xpc_opt);
-    drop(rp_control);
-    drop(router);
-    crate::rp_wifi_tls::mark_wifi_session_ended();
-    Ok(())
 }
 
 /// Sleeps up to `total_ms` in 40 ms slices, returning `false` immediately (< 100 ms) if user stops mirroring.
@@ -7646,8 +7953,8 @@ pub fn spawn_physical_wifi_display_worker(
                                 crate::mirror::update_stage_status(
                                     session_gen,
                                     2,
-                                    "Menyambungkan Wi-Fi",
-                                    "Mencoba ulang koneksi DisplayService Wi-Fi...",
+                                    "Connecting Wi-Fi",
+                                    "Retrying Wi-Fi DisplayService connection...",
                                 );
                             }
                             let retry_delay_ms = match attempt {
@@ -7682,7 +7989,7 @@ pub fn spawn_physical_wifi_display_worker(
 }
 
 /// Opens a CoreDevice tunnel (`Wi-Fi RemotePairing TLS-PSK` or `USB CoreDeviceProxy`) for
-/// HID (`UniversalHIDService` + `Indigo`), Pasteboard, and File Transfer ONLY — NEVER calling
+/// HID (`UniversalHIDService` + `Indigo`), Pasteboard, and File Transfer ONLY - NEVER calling
 /// `DisplayService startmediastream`. This allows AirPlay / Webcam Mode to keep the iPhone
 /// Camera unlocked and avoid H.264/HEVC encoder contention while enabling Windows touch/mouse/keyboard
 /// control whenever iOS accepts `UniversalHIDService` without `DisplayService`.
@@ -7751,7 +8058,7 @@ async fn run_physical_hid_only_session_async(
         return Ok(());
     }
 
-    let (router, _udp_rx) =
+    let (router, udp_rx) =
         CdTunnelRouter::new_with_raw_socket(raw_tunnel, src_ip, dst_ip, rsd_port, raw_data_socket);
     let mut rsd_xpc = XpcH2Session::open(&router, router.rsd_port).await?;
     let rsd_uuid_bytes: [u8; 16] = [
@@ -7786,6 +8093,7 @@ async fn run_physical_hid_only_session_async(
             .and_then(XpcVal::as_u64)
             .unwrap_or(0) as u16
     };
+    let disp_port = svc_port("com.apple.coredevice.displayservice");
     let indigo_port = svc_port("com.apple.coredevice.hid.indigo");
     let uhid_port = svc_port("com.apple.coredevice.hid.universalhidservice");
     let pasteboard_port = svc_port("com.apple.coredevice.pasteboardservice");
@@ -7796,70 +8104,297 @@ async fn run_physical_hid_only_session_async(
     let hid_ready = indigo_port > 0 || uhid_port > 0;
     crate::diag_log::record(
         "airplay_hid",
-        &format!("connected_no_display indigo={indigo_port} uhid={uhid_port} pb={pasteboard_port}"),
+        &format!("connected_no_display indigo={indigo_port} uhid={uhid_port} pb={pasteboard_port} disp={disp_port}"),
     );
     if !hid_ready {
         return Err("RSD advertised no HID services (indigo=0, uhid=0)".into());
     }
 
+    let active_gen = Arc::new(AtomicU64::new(session_gen));
+    let tunnel_mode = Arc::new(AtomicU8::new(TUNNEL_MODE_AIRPLAY_HID));
+    let _handoff_guard = ActiveTunnelHandoffGuard::register(
+        active_gen.clone(),
+        stop.clone(),
+        tunnel_mode.clone(),
+        true,
+        disp_port > 0,
+        is_wifi_transport,
+    );
+
     let (hid_tx, hid_rx) = mpsc::channel::<PhysicalHidEnvelope>();
-    if let Ok(mut g) = hid_tx_slot().lock() {
-        *g = Some(hid_tx);
-    }
-    PHYSICAL_HID_ACTIVE.store(true, Ordering::SeqCst);
+    let _hid_guard = HidSlotGuard::acquire(hid_tx, true);
     crate::mirror::set_hybrid_hid_available(session_gen, true);
-    let _hid_guard = HidSlotGuard;
     spawn_physical_hid_worker(
         router.clone(),
         indigo_port,
         uhid_port,
-        session_gen,
+        active_gen.clone(),
         stop.clone(),
         hid_rx,
     );
 
-    let _pb_guard = PasteboardSlotGuard;
+    let mut _pb_guard = PasteboardSlotGuard::empty();
     if pasteboard_port > 0 {
         let (pb_tx, pb_rx) = mpsc::channel::<PasteboardEnvelope>();
-        if let Ok(mut g) = pb_tx_slot().lock() {
-            *g = Some(pb_tx);
-        }
-        PHYSICAL_PASTEBOARD_ACTIVE.store(true, Ordering::SeqCst);
+        _pb_guard.install(pb_tx);
         spawn_physical_pasteboard_worker(
             router.clone(),
             pasteboard_port,
-            session_gen,
+            active_gen.clone(),
             stop.clone(),
             pb_rx,
         );
     }
 
-    let _fx_guard = FileXferSlotGuard;
+    let mut _fx_guard = FileXferSlotGuard::empty();
     if house_arrest > 0 || afc > 0 {
         let (fx_tx, fx_rx) = mpsc::channel::<FileXferRequest>();
-        if let Ok(mut g) = file_xfer_tx_slot().lock() {
-            *g = Some(fx_tx);
-        }
-        PHYSICAL_FILE_XFER_ACTIVE.store(true, Ordering::SeqCst);
+        _fx_guard.install(fx_tx);
         spawn_physical_file_xfer_worker(
             router.clone(),
             inst_proxy,
             house_arrest,
             afc,
-            session_gen,
+            active_gen.clone(),
             stop.clone(),
             fx_rx,
         );
     }
 
     let mut rsd_xpc_opt = Some(rsd_xpc);
-    while !stop.load(Ordering::Relaxed) && crate::mirror::current_live_session_gen() == session_gen {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut disp_xpc_opt: Option<XpcH2Session> = None;
+    let mut dev_id_str = String::new();
+    let mut rtcp_port: u16 = 0;
+    let mut ours_ssrc: u32 = 0;
+    let mut theirs_ssrc: u32 = 0;
+    let mut picker = Picker::new();
+    let mut depack = HevcDepacketizer::new();
+    let mut au = Vec::new();
+    let mut codec_ready = false;
+    let mut last_applied_sps: Option<Vec<u8>> = None;
+    let mut sent_first_key = false;
+    let mut fir_seq = 1u8;
+    let mut highest_seq = 0u32;
+    let mut last_sr_ntp_mid = 0u32;
+    let mut last_sr_recv_at: Option<Instant> = None;
+    let mut last_rtcp_at = Instant::now();
+    let mut last_pli_at = Instant::now() - Duration::from_secs(1);
+    let mut last_ctrl_drain_at = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) && tunnel_gen_matches(&active_gen) {
+        let cur_mode = tunnel_mode.load(Ordering::Acquire);
+        if cur_mode == TUNNEL_MODE_RESUME_DISPLAY && disp_port > 0 {
+            tunnel_mode.store(TUNNEL_MODE_DISPLAY, Ordering::SeqCst);
+            while udp_rx.try_recv().is_ok() {}
+            match open_display_media_stream(&router, disp_port).await {
+                Ok((dx, new_dev, new_rtcp, new_ours, new_theirs)) => {
+                    disp_xpc_opt = Some(dx);
+                    dev_id_str = new_dev;
+                    rtcp_port = new_rtcp;
+                    ours_ssrc = new_ours;
+                    theirs_ssrc = new_theirs;
+                    picker = Picker::new();
+                    depack = HevcDepacketizer::new();
+                    au.clear();
+                    codec_ready = false;
+                    last_applied_sps = None;
+                    sent_first_key = false;
+                    fir_seq = 1;
+                    highest_seq = 0;
+                    last_sr_ntp_mid = 0;
+                    last_sr_recv_at = None;
+                    last_rtcp_at = Instant::now();
+                    last_pli_at = Instant::now() - Duration::from_secs(1);
+                    crate::diag_log::record("auto_resume", "cold_airplay_hid_upgraded_to_display");
+                }
+                Err(e) => {
+                    crate::diag_log::record("auto_resume", &format!("upgrade_err={e}"));
+                    return Err(e);
+                }
+            }
+        } else if cur_mode == TUNNEL_MODE_AIRPLAY_HID && disp_xpc_opt.is_some() {
+            stop_display_media_stream(&mut disp_xpc_opt, &dev_id_str).await;
+            au.clear();
+            codec_ready = false;
+            sent_first_key = false;
+        }
+
+        if disp_xpc_opt.is_some() {
+            let cur_gen = active_gen.load(Ordering::Acquire);
+            if cur_gen == u64::MAX {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            match udp_rx.recv_timeout(Duration::from_millis(40)) {
+                Ok((sport, dport, data)) if dport == RECEIVER_VIDEO_PORT => {
+                    if rtcp_port == 0 && sport != 0 {
+                        rtcp_port = sport;
+                    }
+                    if is_rtcp(&data) {
+                        if data.len() >= 20 && data[1] == 200 {
+                            let sr_ssrc = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                            if sr_ssrc != 0 {
+                                theirs_ssrc = sr_ssrc;
+                            }
+                            last_sr_ntp_mid = u32::from_be_bytes([data[10], data[11], data[12], data[13]]);
+                            last_sr_recv_at = Some(Instant::now());
+                            if rtcp_port != 0 && ours_ssrc != 0 {
+                                let media = picker.main.unwrap_or(theirs_ssrc);
+                                let block = ReportBlock {
+                                    source_ssrc: media,
+                                    fraction_lost: 0,
+                                    cumulative_lost: 0,
+                                    highest_seq,
+                                    jitter: 0,
+                                    lsr: last_sr_ntp_mid,
+                                    dlsr: 0,
+                                };
+                                let pkt = build_rtcp_rr_sdes_remb(ours_ssrc, block, "", 0);
+                                router.send_udp(RECEIVER_VIDEO_PORT, rtcp_port, &pkt);
+                                last_rtcp_at = Instant::now();
+                            }
+                        }
+                    } else if let Some(pkt) = RtpPacket::parse(&data) {
+                        if theirs_ssrc == 0 {
+                            theirs_ssrc = pkt.ssrc;
+                        }
+                        if picker.main == Some(pkt.ssrc) {
+                            highest_seq = extend_seq(highest_seq, pkt.sequence_number);
+                        }
+                        let held = (
+                            pkt.sequence_number,
+                            pkt.timestamp,
+                            pkt.payload.to_vec(),
+                            pkt.marker,
+                        );
+                        if let Some((fresh, packets)) = picker.push(pkt.ssrc, held) {
+                            if fresh {
+                                depack = HevcDepacketizer::new();
+                                au.clear();
+                                theirs_ssrc = pkt.ssrc;
+                            }
+                            for (seq, ts, payload, marker) in packets {
+                                depack.push_rtp(seq, ts, &payload);
+                                let chunk = depack.take_output();
+                                if !chunk.is_empty() {
+                                    au.extend_from_slice(&chunk);
+                                }
+                                if marker && !au.is_empty() {
+                                    let complete_au = std::mem::take(&mut au);
+                                    let sps_changed = depack.sps.as_deref() != last_applied_sps.as_deref();
+                                    if !codec_ready || sps_changed {
+                                        if let (Some(vps), Some(sps), Some(pps)) = (
+                                            depack.vps.as_deref(),
+                                            depack.sps.as_deref(),
+                                            depack.pps.as_deref(),
+                                        ) {
+                                            let codec_str = hevc_codec_string_from_sps(sps)
+                                                .unwrap_or_else(|| "hev1.1.6.L150.B0".to_string());
+                                            let hvcc = build_hvcc_record(vps, sps, pps);
+                                            let (cw, ch, trim) = parse_hevc_sps_dimensions_and_trim(sps)
+                                                .unwrap_or((1216, 2656, FrameTrim::zero()));
+                                            crate::mirror::update_live_codec_from_sps_with_trim(
+                                                cur_gen,
+                                                &codec_str,
+                                                hvcc.as_deref(),
+                                                cw,
+                                                ch,
+                                                Some(trim),
+                                            );
+                                            last_applied_sps = Some(sps.to_vec());
+                                            codec_ready = true;
+                                        }
+                                    }
+                                    let nalus = split_annexb_nalus(&complete_au);
+                                    let has_key = nalus.iter().any(|n| {
+                                        !n.is_empty() && matches!((n[0] >> 1) & 0x3F, 16..=21)
+                                    });
+                                    if codec_ready && (sent_first_key || has_key) {
+                                        sent_first_key = true;
+                                        crate::mirror::global_on_physical_video_frame_for_gen(
+                                            cur_gen,
+                                            complete_au,
+                                            has_key,
+                                        );
+                                        if has_key {
+                                            crate::mirror::clear_live_pli_request();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if last_ctrl_drain_at.elapsed() >= Duration::from_millis(80) {
+                last_ctrl_drain_at = Instant::now();
+                if let Some(ref mut dx) = disp_xpc_opt {
+                    if dx.drain_incoming_h2_nonblocking().is_err() {
+                        disp_xpc_opt = None;
+                    }
+                }
+                if let Some(ref mut rx_s) = rsd_xpc_opt {
+                    if rx_s.drain_incoming_h2_nonblocking().is_err() {
+                        rsd_xpc_opt = None;
+                    }
+                }
+                if let Some(ref mut ctrl) = rp_control {
+                    let _ = crate::rp_wifi_tls::drain_rp_control_nonblocking(ctrl);
+                }
+            }
+            if rtcp_port > 0 && theirs_ssrc != 0 && last_rtcp_at.elapsed() >= Duration::from_secs(1) {
+                last_rtcp_at = Instant::now();
+                let media = picker.main.unwrap_or(theirs_ssrc);
+                let dlsr = last_sr_recv_at
+                    .map(|t| (t.elapsed().as_secs_f64() * 65536.0).min(u32::MAX as f64) as u32)
+                    .unwrap_or(0);
+                let block = ReportBlock {
+                    source_ssrc: media,
+                    fraction_lost: 0,
+                    cumulative_lost: 0,
+                    highest_seq,
+                    jitter: 0,
+                    lsr: last_sr_ntp_mid,
+                    dlsr,
+                };
+                let pkt = build_rtcp_rr_sdes_remb(ours_ssrc, block, "", 0);
+                router.send_udp(RECEIVER_VIDEO_PORT, rtcp_port, &pkt);
+            }
+            if rtcp_port > 0
+                && theirs_ssrc != 0
+                && (!sent_first_key || crate::mirror::is_live_pli_requested())
+                && last_pli_at.elapsed() >= Duration::from_millis(200)
+            {
+                last_pli_at = Instant::now();
+                crate::mirror::clear_live_pli_request();
+                let media = picker.main.unwrap_or(theirs_ssrc);
+                let block = ReportBlock {
+                    source_ssrc: media,
+                    fraction_lost: 0,
+                    cumulative_lost: 0,
+                    highest_seq,
+                    jitter: 0,
+                    lsr: last_sr_ntp_mid,
+                    dlsr: 0,
+                };
+                let pli = build_keyframe_request(ours_ssrc, "", media, &[block], fir_seq);
+                fir_seq = fir_seq.wrapping_add(1);
+                router.send_udp(RECEIVER_VIDEO_PORT, rtcp_port, &pli);
+            }
+            continue;
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
         if router.stop_pump.load(Ordering::Relaxed) {
             let cause = router
                 .exit_reason()
                 .unwrap_or_else(|| "HID-only CDTunnel closed".to_string());
-            crate::mirror::set_hybrid_hid_available(session_gen, false);
+            let g_now = active_gen.load(Ordering::Acquire);
+            if g_now != u64::MAX {
+                crate::mirror::set_hybrid_hid_available(g_now, false);
+            }
             return Err(cause);
         }
         if let Some(ref mut rx_s) = rsd_xpc_opt {
@@ -7869,12 +8404,19 @@ async fn run_physical_hid_only_session_async(
         }
         if let Some(ref mut ctrl) = rp_control {
             if crate::rp_wifi_tls::drain_rp_control_nonblocking(ctrl).is_err() {
-                crate::mirror::set_hybrid_hid_available(session_gen, false);
+                let g_now = active_gen.load(Ordering::Acquire);
+                if g_now != u64::MAX {
+                    crate::mirror::set_hybrid_hid_available(g_now, false);
+                }
                 return Err("HID-only RPPairing control closed".into());
             }
         }
     }
-    crate::mirror::set_hybrid_hid_available(session_gen, false);
+    stop_display_media_stream(&mut disp_xpc_opt, &dev_id_str).await;
+    let g_now = active_gen.load(Ordering::Acquire);
+    if g_now != u64::MAX {
+        crate::mirror::set_hybrid_hid_available(g_now, false);
+    }
     Ok(())
 }
 

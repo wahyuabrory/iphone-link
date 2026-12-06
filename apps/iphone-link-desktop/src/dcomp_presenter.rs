@@ -1442,6 +1442,7 @@ const WM_NCHITTEST_MSG: u32 = 0x0084;
 const WM_NCACTIVATE_MSG: u32 = 0x0086;
 const WM_NCMOUSEMOVE_MSG: u32 = 0x00A0;
 const WM_NCLBUTTONDOWN_MSG: u32 = 0x00A1;
+const WM_INPUT_MSG: u32 = 0x00FF;
 const WM_KEYDOWN_MSG: u32 = 0x0100;
 const WM_KEYUP_MSG: u32 = 0x0101;
 const WM_CHAR_MSG: u32 = 0x0102;
@@ -2361,6 +2362,344 @@ unsafe extern "system" fn ole_dt_drop(
     0
 }
 
+// ============================================================================
+// Windows Precision Touchpad Raw Input Contact Tracker (`0x0D / 0x05`)
+// Tracks live finger count so pinch-to-zoom holds indefinitely while >= 2
+// fingers remain on the touchpad and releases immediately (< 8 ms) on lift.
+// ============================================================================
+
+static LIVE_TOUCHPAD_CONTACTS: AtomicU32 = AtomicU32::new(0);
+static LAST_PTP_REPORT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn ptp_mono_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub fn live_touchpad_contact_count() -> u32 {
+    LIVE_TOUCHPAD_CONTACTS.load(Ordering::Acquire)
+}
+
+pub fn reset_live_touchpad_contact_count() {
+    LIVE_TOUCHPAD_CONTACTS.store(0, Ordering::SeqCst);
+}
+
+/// Returns `true` while >= 2 fingers are physically resting on a Windows Precision Touchpad
+/// (with a 30 s hardware-disconnect safety cap so a detached USB/BT touchpad can never stick).
+pub fn is_touchpad_pinch_held() -> bool {
+    if LIVE_TOUCHPAD_CONTACTS.load(Ordering::Acquire) < 2 {
+        return false;
+    }
+    let last = LAST_PTP_REPORT_MS.load(Ordering::Acquire);
+    let now = ptp_mono_ms();
+    if now.saturating_sub(last) > 30_000 {
+        LIVE_TOUCHPAD_CONTACTS.store(0, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+#[repr(C)]
+struct RawInputDeviceWin32 {
+    us_usage_page: u16,
+    us_usage: u16,
+    dw_flags: u32,
+    hwnd_target: *mut c_void,
+}
+
+#[repr(C)]
+struct RawInputHeaderWin32 {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: *mut c_void,
+    w_param: usize,
+}
+
+struct PtpRawInputApi {
+    register_raw_input_devices:
+        Option<unsafe extern "system" fn(*const RawInputDeviceWin32, u32, u32) -> i32>,
+    get_raw_input_data:
+        Option<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32>,
+    get_raw_input_device_info_w:
+        Option<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32) -> u32>,
+    hidp_get_usage_value: Option<
+        unsafe extern "system" fn(u32, u16, u16, u16, *mut u32, *mut c_void, *const u8, u32) -> i32,
+    >,
+    hidp_get_usages: Option<
+        unsafe extern "system" fn(
+            u32,
+            u16,
+            u16,
+            *mut u16,
+            *mut u32,
+            *mut c_void,
+            *const u8,
+            u32,
+        ) -> i32,
+    >,
+}
+
+fn ptp_raw_input_api() -> &'static PtpRawInputApi {
+    static API: OnceLock<PtpRawInputApi> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        }
+        let u32_w: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let h_user = GetModuleHandleW(u32_w.as_ptr());
+        let hid_w: Vec<u16> = "hid.dll\0".encode_utf16().collect();
+        let h_hid = LoadLibraryW(hid_w.as_ptr());
+
+        let resolve_user = |name: &[u8]| -> *mut c_void {
+            if h_user.is_null() {
+                std::ptr::null_mut()
+            } else {
+                GetProcAddress(h_user, name.as_ptr() as *const i8)
+            }
+        };
+        let resolve_hid = |name: &[u8]| -> *mut c_void {
+            if h_hid.is_null() {
+                std::ptr::null_mut()
+            } else {
+                GetProcAddress(h_hid, name.as_ptr() as *const i8)
+            }
+        };
+
+        let p_reg = resolve_user(b"RegisterRawInputDevices\0");
+        let p_data = resolve_user(b"GetRawInputData\0");
+        let p_info = resolve_user(b"GetRawInputDeviceInfoW\0");
+        let p_val = resolve_hid(b"HidP_GetUsageValue\0");
+        let p_usg = resolve_hid(b"HidP_GetUsages\0");
+
+        PtpRawInputApi {
+            register_raw_input_devices: (!p_reg.is_null()).then(|| std::mem::transmute(p_reg)),
+            get_raw_input_data: (!p_data.is_null()).then(|| std::mem::transmute(p_data)),
+            get_raw_input_device_info_w: (!p_info.is_null()).then(|| std::mem::transmute(p_info)),
+            hidp_get_usage_value: (!p_val.is_null()).then(|| std::mem::transmute(p_val)),
+            hidp_get_usages: (!p_usg.is_null()).then(|| std::mem::transmute(p_usg)),
+        }
+    })
+}
+
+struct PtpDeviceState {
+    preparsed: Vec<u8>,
+    frame_expected: u32,
+    frame_seen: u32,
+    frame_active_tips: u32,
+}
+
+unsafe fn register_touchpad_raw_input(hwnd: *mut c_void) -> bool {
+    let api = ptp_raw_input_api();
+    let Some(reg) = api.register_raw_input_devices else {
+        return false;
+    };
+    let rid = RawInputDeviceWin32 {
+        us_usage_page: 0x0D, // HID_USAGE_PAGE_DIGITIZER
+        us_usage: 0x05,      // HID_USAGE_DIGITIZER_TOUCH_PAD
+        dw_flags: 0,
+        hwnd_target: hwnd,
+    };
+    reg(&rid, 1, std::mem::size_of::<RawInputDeviceWin32>() as u32) != 0
+}
+
+unsafe fn handle_wm_input_touchpad(h_raw_input: *mut c_void) {
+    const RID_INPUT: u32 = 0x1000_0003;
+    const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+    const RIM_TYPEHID: u32 = 2;
+    const HIDP_INPUT: u32 = 0;
+    const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000u32 as i32;
+    const USAGE_PAGE_DIGITIZER: u16 = 0x0D;
+    const USAGE_TIP_SWITCH: u16 = 0x42;
+    const USAGE_CONTACT_COUNT: u16 = 0x54;
+
+    let api = ptp_raw_input_api();
+    let (Some(get_data), Some(get_info), Some(get_val), Some(get_usages)) = (
+        api.get_raw_input_data,
+        api.get_raw_input_device_info_w,
+        api.hidp_get_usage_value,
+        api.hidp_get_usages,
+    ) else {
+        return;
+    };
+
+    let hdr_sz = std::mem::size_of::<RawInputHeaderWin32>() as u32;
+    let mut size: u32 = 0;
+    if get_data(h_raw_input, RID_INPUT, std::ptr::null_mut(), &mut size, hdr_sz) != 0
+        || size < hdr_sz + 8
+        || size > 8192
+    {
+        return;
+    }
+
+    let mut stack_buf = [0u8; 512];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let buf: &mut [u8] = if (size as usize) <= stack_buf.len() {
+        &mut stack_buf[..size as usize]
+    } else {
+        heap_buf.resize(size as usize, 0);
+        &mut heap_buf[..size as usize]
+    };
+
+    let mut read_sz = size;
+    if get_data(
+        h_raw_input,
+        RID_INPUT,
+        buf.as_mut_ptr().cast(),
+        &mut read_sz,
+        hdr_sz,
+    ) == u32::MAX
+        || read_sz < hdr_sz + 8
+    {
+        return;
+    }
+
+    let header = std::ptr::read_unaligned(buf.as_ptr().cast::<RawInputHeaderWin32>());
+    if header.dw_type != RIM_TYPEHID || header.h_device.is_null() {
+        return;
+    }
+
+    let hid_off = hdr_sz as usize;
+    let dw_size_hid = u32::from_le_bytes([
+        buf[hid_off],
+        buf[hid_off + 1],
+        buf[hid_off + 2],
+        buf[hid_off + 3],
+    ]) as usize;
+    let dw_count = u32::from_le_bytes([
+        buf[hid_off + 4],
+        buf[hid_off + 5],
+        buf[hid_off + 6],
+        buf[hid_off + 7],
+    ]) as usize;
+    if dw_size_hid == 0 || dw_count == 0 {
+        return;
+    }
+    let data_off = hid_off + 8;
+    if data_off.saturating_add(dw_size_hid.saturating_mul(dw_count)) > read_sz as usize {
+        return;
+    }
+
+    static DEV_CACHE: OnceLock<Mutex<std::collections::HashMap<usize, PtpDeviceState>>> =
+        OnceLock::new();
+    let cache = DEV_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let Ok(mut map) = cache.lock() else {
+        return;
+    };
+    let dev_key = header.h_device as usize;
+    let state = map.entry(dev_key).or_insert_with(|| {
+        let mut pp_sz: u32 = 0;
+        let _ = get_info(
+            header.h_device,
+            RIDI_PREPARSEDDATA,
+            std::ptr::null_mut(),
+            &mut pp_sz,
+        );
+        let mut pp = vec![0u8; pp_sz.min(65_536) as usize];
+        if !pp.is_empty() {
+            let mut actual = pp.len() as u32;
+            if get_info(
+                header.h_device,
+                RIDI_PREPARSEDDATA,
+                pp.as_mut_ptr().cast(),
+                &mut actual,
+            ) == u32::MAX
+            {
+                pp.clear();
+            }
+        }
+        PtpDeviceState {
+            preparsed: pp,
+            frame_expected: 0,
+            frame_seen: 0,
+            frame_active_tips: 0,
+        }
+    });
+    if state.preparsed.is_empty() {
+        return;
+    }
+    let pp_ptr = state.preparsed.as_mut_ptr().cast::<c_void>();
+
+    for idx in 0..dw_count.min(8) {
+        let off = data_off + idx * dw_size_hid;
+        let report = &buf[off..off + dw_size_hid];
+
+        let mut contact_count: u32 = 0;
+        let has_cc = get_val(
+            HIDP_INPUT,
+            USAGE_PAGE_DIGITIZER,
+            0,
+            USAGE_CONTACT_COUNT,
+            &mut contact_count,
+            pp_ptr,
+            report.as_ptr(),
+            dw_size_hid as u32,
+        ) == HIDP_STATUS_SUCCESS;
+
+        let mut packet_collections = 0u32;
+        let mut packet_tips = 0u32;
+        for lc in 1u16..=8u16 {
+            let mut usages = [0u16; 16];
+            let mut ulen = usages.len() as u32;
+            let st = get_usages(
+                HIDP_INPUT,
+                USAGE_PAGE_DIGITIZER,
+                lc,
+                usages.as_mut_ptr(),
+                &mut ulen,
+                pp_ptr,
+                report.as_ptr(),
+                dw_size_hid as u32,
+            );
+            if st == HIDP_STATUS_SUCCESS {
+                packet_collections += 1;
+                let n = (ulen as usize).min(usages.len());
+                if usages[..n].contains(&USAGE_TIP_SWITCH) {
+                    packet_tips += 1;
+                }
+            }
+        }
+
+        if has_cc && contact_count > 0 {
+            if packet_collections == 0 {
+                // Fallback when driver exposes Contact Count without per-collection Tip Switch.
+                LIVE_TOUCHPAD_CONTACTS.store(contact_count, Ordering::SeqCst);
+                LAST_PTP_REPORT_MS.store(ptp_mono_ms(), Ordering::SeqCst);
+                state.frame_expected = 0;
+                state.frame_seen = 0;
+                state.frame_active_tips = 0;
+            } else if packet_collections >= contact_count {
+                // Parallel-mode single-packet frame: exact active finger count is ready immediately.
+                LIVE_TOUCHPAD_CONTACTS.store(packet_tips, Ordering::SeqCst);
+                LAST_PTP_REPORT_MS.store(ptp_mono_ms(), Ordering::SeqCst);
+                state.frame_expected = 0;
+                state.frame_seen = 0;
+                state.frame_active_tips = 0;
+            } else {
+                // Hybrid multi-packet frame start: accumulate until all `contact_count` contacts arrive.
+                state.frame_expected = contact_count;
+                state.frame_seen = packet_collections;
+                state.frame_active_tips = packet_tips;
+            }
+        } else if state.frame_expected > 0 && packet_collections > 0 {
+            // Hybrid multi-packet continuation (`contact_count == 0`).
+            state.frame_seen = state.frame_seen.saturating_add(packet_collections);
+            state.frame_active_tips = state.frame_active_tips.saturating_add(packet_tips);
+            if state.frame_seen >= state.frame_expected {
+                LIVE_TOUCHPAD_CONTACTS.store(state.frame_active_tips, Ordering::SeqCst);
+                LAST_PTP_REPORT_MS.store(ptp_mono_ms(), Ordering::SeqCst);
+                state.frame_expected = 0;
+                state.frame_seen = 0;
+                state.frame_active_tips = 0;
+            }
+        } else if has_cc && contact_count == 0 {
+            LIVE_TOUCHPAD_CONTACTS.store(0, Ordering::SeqCst);
+            LAST_PTP_REPORT_MS.store(ptp_mono_ms(), Ordering::SeqCst);
+        }
+    }
+}
+
 unsafe fn register_ole_drop_target(hwnd: *mut c_void) -> bool {
     let fns = dcomp_win32();
     let (Some(ole_init), Some(reg_dd)) = (fns.ole_initialize, fns.register_drag_drop) else {
@@ -2391,7 +2730,7 @@ pub struct DcompHostHooks {
     pub on_hover_change: Box<dyn Fn(bool, i32, i32)>,
     pub on_nchittest: Box<dyn Fn(i32, i32, i32, i32, f32) -> isize>,
     pub on_pointer_event: Box<dyn Fn(u32, i32, i32) -> bool>,
-    pub on_wheel_event: Box<dyn Fn(i32, i32, i32, bool) -> bool>,
+    pub on_wheel_event: Box<dyn Fn(i32, i32, i32, bool, bool) -> bool>,
     pub on_key_event: Box<dyn Fn(u32, usize, isize) -> bool>,
     pub on_drag_hover: Box<dyn Fn(DropHoverEvent) -> bool>,
     pub on_content_dropped: Box<dyn Fn(DropPayload, Option<(i32, i32)>)>,
@@ -2718,6 +3057,7 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             0
         }
         WM_CANCELMODE_MSG => {
+            reset_live_touchpad_contact_count();
             if let Some(ref hooks) = *host.hooks.borrow() {
                 let _ = (hooks.on_pointer_event)(WM_CANCELMODE_MSG, 0, 0);
             }
@@ -2847,6 +3187,8 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             let active = (wparam & 0xFFFF) != 0;
             if active {
                 let _ = (fns.set_focus)(hwnd_ptr);
+            } else {
+                reset_live_touchpad_contact_count();
             }
             if let Some(ref hooks) = *host.hooks.borrow() {
                 let _ = (hooks.on_key_event)(WM_ACTIVATE_MSG, if active { 1 } else { 0 }, 0);
@@ -3317,18 +3659,24 @@ unsafe extern "system" fn dcomp_host_wnd_proc(
             0
         }
         WM_CONTEXTMENU_MSG => 0,
+        WM_INPUT_MSG => {
+            handle_wm_input_touchpad(lparam as *mut c_void);
+            def_proc()
+        }
         WM_MOUSEWHEEL_MSG | WM_MOUSEHWHEEL_MSG => {
             let sx = (lparam & 0xFFFF) as i16 as i32;
             let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut pt = PtWin32 { x: sx, y: sy };
             let _ = (fns.screen_to_client)(hwnd_ptr, &mut pt);
+            let fw_keys = (wparam & 0xFFFF) as u16;
+            let mk_ctrl = (fw_keys & 0x0008) != 0; // MK_CONTROL (set by Windows PTP pinch & Ctrl+Wheel)
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
             let is_horiz = msg == WM_MOUSEHWHEEL_MSG;
             let consumed = host
                 .hooks
                 .borrow()
                 .as_ref()
-                .map(|h| (h.on_wheel_event)(pt.x, pt.y, delta, is_horiz))
+                .map(|h| (h.on_wheel_event)(pt.x, pt.y, delta, is_horiz, mk_ctrl))
                 .unwrap_or(false);
             if !consumed {
                 let s = host.scale.get();
@@ -3661,6 +4009,7 @@ pub fn create_single_dcomp_host(
     if hwnd_ptr.is_null() {
         return Err("CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP) failed".to_string());
     }
+    let _ = unsafe { register_touchpad_raw_input(hwnd_ptr) };
     let ole_drop_ok = unsafe { register_ole_drop_target(hwnd_ptr) };
     if !ole_drop_ok {
         if let Some(daf) = fns.drag_accept_files {

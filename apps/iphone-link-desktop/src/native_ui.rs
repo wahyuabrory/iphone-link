@@ -1,4 +1,4 @@
-//! Tahap 265 — Single-Process Native Slint GUI Shell (`--native-ui` & `--native-ui-selftest`).
+//! Tahap 265 - Single-Process Native Slint GUI Shell (`--native-ui` & `--native-ui-selftest`).
 //!
 //! Replaces WebView2 HTML/CSS/JS with a single-process WinUI 3 Liquid Glass Slint shell
 //! paired with Windows 11 Thin Acrylic (`SetWindowCompositionAttribute` + `DWMWA_WINDOW_CORNER_PREFERENCE`),
@@ -3506,7 +3506,7 @@ fn sync_dcomp_video_layout(
     let vis = force_visible.unwrap_or_else(|| {
         should_video_hwnd_be_visible(&phase, &stage) && ui.get_first_frame_ready()
     });
-    // Settings now opens in its own standalone SettingsWindow — NEVER break chromeless mode or resize the phone!
+    // Settings now opens in its own standalone SettingsWindow - NEVER break chromeless mode or resize the phone!
     let _ = drawer_open;
     let chromeless = vis;
     let prev_chromeless = LIVE_CHROMELESS_MIRROR.swap(chromeless, Ordering::SeqCst);
@@ -5501,7 +5501,12 @@ pub fn run_native_ui(
         )
     };
 
+    let init_webcam_res = state
+        .lock()
+        .map(|s| s.webcam_resolution.clone())
+        .unwrap_or_else(|_| "1080p30".to_string());
     let lan_ip = detect_local_lan_ipv4();
+    let http_server_port = server.port;
     let bridge_url = format!("http://{}:{}/c?u=", lan_ip, server.port);
     let hydrated_pin = if should_hydrate_disk_pin(false) {
         server_v4::get_hydrated_unlock_pin()
@@ -5567,6 +5572,8 @@ pub fn run_native_ui(
     ui.set_selected_audio_output_device(SharedString::from(
         airplay::get_airplay_audio_output_device().as_str(),
     ));
+    ui.set_webcam_resolution(SharedString::from(init_webcam_res.as_str()));
+    ui.set_has_virtual_cable(airplay::find_virtual_cable_device().is_some());
     let init_ready_pill = if init_en { "Ready" } else { "Siap" };
     ui.set_status_pill(SharedString::from(init_ready_pill));
     ui.set_status_pill_compact(SharedString::from(init_ready_pill));
@@ -5722,10 +5729,12 @@ pub fn run_native_ui(
         init_crops.2.max(0) as u32,
         init_crops.3.max(0) as u32,
     );
+    comp_pipeline.set_virtual_camera_resolution_preset(&init_webcam_res);
     comp_pipeline.attach_input_router(input_router.clone());
     set_active_video_view_weak(comp_pipeline.weak_view());
 
     let pipeline: Rc<RefCell<Option<LiveVideoPipeline>>> = Rc::new(RefCell::new(Some(comp_pipeline)));
+    let safari_cam: Rc<RefCell<Option<crate::safari_cam::SafariCamServer>>> = Rc::new(RefCell::new(None));
     let parent_hwnd_cell = Rc::new(Cell::new(0isize));
     // DirectComposition HWND hooks replace legacy winit/FocusScope double-dispatch!
     let subclass_installed = Rc::new(Cell::new(true));
@@ -6621,7 +6630,7 @@ pub fn run_native_ui(
             let cap_w = pointer_captured_hook.clone();
             let router_c = input_router.clone();
             let rh_w = right_hold_state.clone();
-            Box::new(move |cx, cy, delta, is_horiz| {
+            Box::new(move |cx, cy, delta, is_horiz, mk_ctrl| {
                 if !v_act.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -6674,8 +6683,9 @@ pub fn run_native_ui(
                 ) else {
                     return false;
                 };
-                let ctrl = unsafe { ((win32().get_key_state)(VK_CONTROL) as u16 & 0x8000) != 0 }
+                let ctrl_phys = unsafe { ((win32().get_key_state)(VK_CONTROL) as u16 & 0x8000) != 0 }
                     || sub_c.ctrl_down.load(Ordering::Relaxed);
+                let ctrl = mk_ctrl || ctrl_phys;
                 let shift = unsafe { ((win32().get_key_state)(0x10) as u16 & 0x8000) != 0 };
                 let (delta_x, delta_y) = if is_horiz {
                     (delta, 0)
@@ -6718,6 +6728,8 @@ pub fn run_native_ui(
                 if msg == 0x0006 {
                     if wparam == 0 {
                         sub_c.ctrl_down.store(false, Ordering::SeqCst);
+                        router_c.set_ctrl_held(false);
+                        router_c.cancel_active_touch();
                         deactivate_clip_seq.store(
                             crate::ocr_engine::get_clipboard_sequence_number(),
                             Ordering::SeqCst,
@@ -6849,6 +6861,7 @@ pub fn run_native_ui(
                         let vk = (wparam & 0xFFFF) as u16;
                         if matches!(vk, 0x11 | 0xA2 | 0xA3) {
                             sub_c.ctrl_down.store(true, Ordering::SeqCst);
+                            router_c.set_ctrl_held(true);
                             return true;
                         }
                         if vk == VK_F4 as u16 && alt {
@@ -6919,6 +6932,7 @@ pub fn run_native_ui(
                         let vk = (wparam & 0xFFFF) as u16;
                         if matches!(vk, 0x11 | 0xA2 | 0xA3) {
                             sub_c.ctrl_down.store(false, Ordering::SeqCst);
+                            router_c.set_ctrl_held(false);
                         }
                         router_c.handle_key_event(StageKeyEvent::KeyUp {
                             vk,
@@ -7812,6 +7826,23 @@ pub fn run_native_ui(
         if s.get_fb_diag_copy_text() != u.get_fb_diag_copy_text() { s.set_fb_diag_copy_text(u.get_fb_diag_copy_text()); }
         if s.get_webcam_mode_active() != u.get_webcam_mode_active() { s.set_webcam_mode_active(u.get_webcam_mode_active()); }
         if s.get_webcam_status_text() != u.get_webcam_status_text() { s.set_webcam_status_text(u.get_webcam_status_text()); }
+        if s.get_webcam_resolution() != u.get_webcam_resolution() { s.set_webcam_resolution(u.get_webcam_resolution()); }
+        if s.get_has_virtual_cable() != u.get_has_virtual_cable() { s.set_has_virtual_cable(u.get_has_virtual_cable()); }
+        if s.get_vb_cable_status_text() != u.get_vb_cable_status_text() { s.set_vb_cable_status_text(u.get_vb_cable_status_text()); }
+        if s.get_safari_cam_mic_level() != u.get_safari_cam_mic_level() { s.set_safari_cam_mic_level(u.get_safari_cam_mic_level()); }
+        if s.get_webcam_source() != u.get_webcam_source() { s.set_webcam_source(u.get_webcam_source()); }
+        if s.get_safari_cam_active() != u.get_safari_cam_active() { s.set_safari_cam_active(u.get_safari_cam_active()); }
+        if s.get_safari_cam_url() != u.get_safari_cam_url() {
+            s.set_safari_cam_url(u.get_safari_cam_url());
+            s.set_safari_cam_qr(u.get_safari_cam_qr());
+        }
+        if s.get_has_safari_cam_qr() != u.get_has_safari_cam_qr() {
+            s.set_has_safari_cam_qr(u.get_has_safari_cam_qr());
+            if u.get_has_safari_cam_qr() {
+                s.set_safari_cam_qr(u.get_safari_cam_qr());
+            }
+        }
+        if s.get_safari_cam_status_text() != u.get_safari_cam_status_text() { s.set_safari_cam_status_text(u.get_safari_cam_status_text()); }
         if s.get_selected_audio_output_device() != u.get_selected_audio_output_device() {
             s.set_selected_audio_output_device(u.get_selected_audio_output_device());
         }
@@ -7861,6 +7892,12 @@ pub fn run_native_ui(
                 fwd1!(on_set_device_profile, invoke_set_device_profile);
                 fwd1!(on_set_stream_mode, invoke_set_stream_mode);
                 fwd0!(on_toggle_webcam_mode, invoke_toggle_webcam_mode);
+                fwd1!(on_set_webcam_source, invoke_set_webcam_source);
+                fwd1!(on_set_webcam_resolution, invoke_set_webcam_resolution);
+                fwd0!(on_open_vb_cable_download, invoke_open_vb_cable_download);
+                fwd0!(on_toggle_safari_cam, invoke_toggle_safari_cam);
+                fwd0!(on_copy_safari_cam_link, invoke_copy_safari_cam_link);
+                fwd0!(on_copy_safari_cam_setup_link, invoke_copy_safari_cam_setup_link);
                 fwd1!(on_set_auto_rotate, invoke_set_auto_rotate);
                 fwd0!(on_reset_window_size, invoke_reset_window_size);
                 {
@@ -8160,7 +8197,7 @@ pub fn run_native_ui(
         });
     }
 
-    // Standalone Apple System Settings toggle — NEVER resizes or alters the mirrored iPhone window!
+    // Standalone Apple System Settings toggle - NEVER resizes or alters the mirrored iPhone window!
     {
         let ui_weak = ui.as_weak();
         let sw_weak = settings_ui.as_ref().map(|s| s.as_weak());
@@ -8250,6 +8287,9 @@ pub fn run_native_ui(
     }
     {
         let ui_weak = ui.as_weak();
+        let sw_weak_lang = settings_ui.as_ref().map(|s| s.as_weak());
+        let hb_weak_lang = hover_bar_ui.as_ref().map(|b| b.as_weak());
+        let scam_lang = safari_cam.clone();
         let st_c = state.clone();
         let wd_c = web_dir.clone();
         ui.on_set_lang_en(move |en| {
@@ -8322,15 +8362,39 @@ pub fn run_native_ui(
                     let is_airplay = u.get_stream_mode() == "airplay" || mirror::is_airplay_active();
                     u.set_webcam_status_text(SharedString::from(if is_airplay {
                         if en {
-                            "Active: \"iPhone Link\" webcam (AirPlay + Camera)"
+                            "Active: Mirror stream -> \"iPhone Link\" webcam"
                         } else {
-                            "Aktif: webcam \"iPhone Link\" (AirPlay + Kamera)"
+                            "Aktif: Layar mirror -> webcam \"iPhone Link\""
                         }
                     } else if en {
                         "Active: \"iPhone Link\" webcam (live stream)"
                     } else {
                         "Aktif: webcam \"iPhone Link\" (stream aktif)"
                     }));
+                }
+                if u.get_safari_cam_active() {
+                    let connected = scam_lang
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| c.status().connected);
+                    if !connected {
+                        u.set_safari_cam_status_text(SharedString::from(if en {
+                            "Scan QR with iPhone Camera (HW H.264 · Cool)"
+                        } else {
+                            "Scan QR pakai Kamera iPhone (HW H.264 · Dingin)"
+                        }));
+                    }
+                }
+                if let Some(ref sw_w) = sw_weak_lang {
+                    if let Some(sw) = sw_w.upgrade() {
+                        sync_settings_from_main(&u, &sw);
+                        flush_active_settings_ui_frame();
+                    }
+                }
+                if let Some(ref hb_w) = hb_weak_lang {
+                    if let Some(hb) = hb_w.upgrade() {
+                        hb.set_lang_en(en);
+                    }
                 }
                 record_ui_action("set_lang_en", &format!("langEn={en}"), Some(&u));
             }
@@ -8448,7 +8512,7 @@ pub fn run_native_ui(
             sub_st.pin_editing.store(true, Ordering::SeqCst);
             if let Some(u) = ui_weak.upgrade() {
                 u.set_pin_editing(true);
-                // Record only length — NEVER plaintext PIN characters
+                // Record only length - NEVER plaintext PIN characters
                 record_ui_action("pin_edit", &format!("len={}", txt_ss.as_str().len()), Some(&u));
             }
         });
@@ -8700,7 +8764,7 @@ pub fn run_native_ui(
                 let _guard = lock_t.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/settings", r#"{"streamMode":"airplay"}"#);
                 let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/screen/stop", "{}");
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(25));
                 let res = resolve_udid_and_start_mirror_v2(&st_t, &wd_t, &udid, &transport, "airplay", lang_en);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u2) = ui_w2.upgrade() {
@@ -8995,7 +9059,7 @@ pub fn run_native_ui(
             std::thread::spawn(move || {
                 let _guard = lock_t.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = inprocess_api(&st_t, &wd_t, "POST", "/api/screen/stop", "{}");
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(25));
                 let res = resolve_udid_and_start_mirror_v2(
                     &st_t, &wd_t, &udid, &transport, "auto", lang_en,
                 );
@@ -9685,6 +9749,7 @@ pub fn run_native_ui(
         let st_c = state.clone();
         let wd_c = web_dir.clone();
         let sm_c = stream_mode_shared.clone();
+        let pipe_rc = pipeline.clone();
         ui.on_set_stream_mode(move |mode_ss| {
             let mode = if mode_ss.as_str().trim().eq_ignore_ascii_case("airplay") {
                 "airplay"
@@ -9712,15 +9777,24 @@ pub fn run_native_ui(
                     // tap Screen Mirroring -> "iPhone Link" directly from PC.
                     let udid_now = u.get_selected_udid().to_string();
                     let tr_now = u.get_transport_tab().to_string();
+                    let wifi_ip_now = (!udid_now.is_empty())
+                        .then(|| {
+                            iphone_link_apple::wifi::read_device_metadata_from_wifi_state(
+                                &udid_now,
+                            )
+                            .last_ip
+                        })
+                        .flatten();
                     std::thread::spawn(move || {
                         match mirror::start_airplay_handoff_standby(
                             (!udid_now.is_empty()).then_some(udid_now.as_str()),
                             &tr_now,
-                            None,
+                            wifi_ip_now.as_deref(),
                         ) {
                             Ok(_) => {
-                                // Give mDNS packets #1 and #2 (~70 ms) to reach iOS before opening Control Center.
-                                std::thread::sleep(Duration::from_millis(70));
+                                // Bursts #1 (0 ms) and #2 (20 ms, multicast + direct unicast to iPhone)
+                                // fire before Control Center slides down; bursts #3/#4 follow during animation.
+                                std::thread::sleep(Duration::from_millis(25));
                                 if !mirror::is_airplay_active() && hid::is_physical_hid_active() {
                                     let _ = hid::dispatch_physical_swipe_direction("control_center");
                                 }
@@ -9733,10 +9807,33 @@ pub fn run_native_ui(
                             }
                         }
                     });
-                } else if prev_mode != mode && (phase == "running" || phase == "starting") {
+                } else if (prev_mode != mode || (mode == "auto" && mirror::is_airplay_active()))
+                    && (phase == "running" || phase == "starting")
+                {
                     if mode == "auto" && !mirror::is_airplay_active() {
                         // Cancel background AirPlay standby without interrupting live CoreDevice mirror.
                         mirror::cancel_airplay_handoff_standby();
+                    } else if mode == "auto"
+                        && mirror::is_airplay_active()
+                        && iphone_link_apple::physical_stream::can_resume_live_tunnel_display()
+                    {
+                        // Zero-teardown AirPlay -> Auto switch over the already-open CoreDevice tunnel:
+                        // ~250 ms DisplayService resume, 0 ms HID dropout, 0 Virtual Camera disconnect!
+                        u.set_is_airplay_session(false);
+                        u.set_is_airplay_standalone(false);
+                        if let Some(ref p) = *pipe_rc.borrow() {
+                            p.set_airplay_mode(false);
+                        }
+                        let ui_fb = ui_weak.clone();
+                        std::thread::spawn(move || {
+                            if mirror::switch_airplay_to_coredevice_seamless().is_none() {
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(u2) = ui_fb.upgrade() {
+                                        u2.invoke_restart_mirror();
+                                    }
+                                });
+                            }
+                        });
                     } else {
                         should_live_switch = true;
                     }
@@ -9756,14 +9853,17 @@ pub fn run_native_ui(
         });
     }
     {
-        // Unified 1-click Webcam Mode (Zero-Disconnect):
-        // Streams the CURRENT live mirror (CoreDevice Auto OR AirPlay) directly to the Windows 11
-        // Virtual Camera ("iPhone Link") without killing an active session or forcing an AirPlay prompt.
-        // If mirroring is idle, starts in the user's selected Stream Mode.
+        // Unified 1-switch iPhone Webcam:
+        // - In "direct" mode (default): runs Wireless Direct Camera (QR + Apple VideoToolbox HW H.264, zero AirPlay).
+        // - In "mirror" mode: streams the live mirror feed to Windows "iPhone Link" virtual camera.
         let ui_weak = ui.as_weak();
         let pipe_rc = pipeline.clone();
         ui.on_toggle_webcam_mode(move || {
             let Some(u) = ui_weak.upgrade() else { return };
+            if u.get_webcam_source() == "direct" {
+                u.invoke_toggle_safari_cam();
+                return;
+            }
             let want_on = !u.get_webcam_mode_active();
             let en = u.get_lang_en();
             let res = if let Some(ref p) = *pipe_rc.borrow() {
@@ -9778,9 +9878,9 @@ pub fn run_native_ui(
                         let is_airplay = u.get_stream_mode() == "airplay" || mirror::is_airplay_active();
                         u.set_webcam_status_text(SharedString::from(if is_airplay {
                             if en {
-                                "Active: \"iPhone Link\" webcam (AirPlay + Camera)"
+                                "Active: Mirror stream -> \"iPhone Link\" webcam"
                             } else {
-                                "Aktif: webcam \"iPhone Link\" (AirPlay + Kamera)"
+                                "Aktif: Layar mirror -> webcam \"iPhone Link\""
                             }
                         } else if en {
                             "Active: \"iPhone Link\" webcam (live stream)"
@@ -9802,6 +9902,315 @@ pub fn run_native_ui(
                     record_ui_action("toggle_webcam_mode_err", &err, Some(&u));
                 }
             }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let pipe_rc = pipeline.clone();
+        let scam_rc = safari_cam.clone();
+        ui.on_set_webcam_source(move |src_ss| {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let next = if src_ss.as_str() == "mirror" { "mirror" } else { "direct" };
+            if u.get_webcam_source().as_str() == next {
+                return;
+            }
+            let was_on = u.get_webcam_mode_active();
+            // Cleanly stop previous active source before switching
+            if was_on {
+                if next == "mirror" {
+                    if let Some(mut cam) = scam_rc.borrow_mut().take() {
+                        cam.stop();
+                    }
+                    crate::safari_cam::set_active_cam_url_for_setup(None);
+                    if let Some(ref p) = *pipe_rc.borrow() {
+                        let _ = p.set_external_virtual_camera_enabled(false);
+                    }
+                    u.set_safari_cam_active(false);
+                    u.set_has_safari_cam_qr(false);
+                    u.set_safari_cam_url(SharedString::from(""));
+                    u.set_safari_cam_status_text(SharedString::from(""));
+                } else if let Some(ref p) = *pipe_rc.borrow() {
+                    let _ = p.set_virtual_camera_enabled(false);
+                }
+                u.set_webcam_mode_active(false);
+            }
+            u.set_webcam_source(SharedString::from(next));
+            if was_on {
+                u.invoke_toggle_webcam_mode();
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st_c = state.clone();
+        let pipe_rc = pipeline.clone();
+        let scam_rc = safari_cam.clone();
+        ui.on_set_webcam_resolution(move |preset_ss| {
+            let norm = server_v4::save_webcam_resolution_sync(&st_c, preset_ss.as_str());
+            if let Some(ref p) = *pipe_rc.borrow() {
+                p.set_virtual_camera_resolution_preset(&norm);
+            }
+            if let Some(ref cam) = *scam_rc.borrow() {
+                cam.set_resolution_preset(&norm);
+            }
+            if let Some(u) = ui_weak.upgrade() {
+                u.set_webcam_resolution(SharedString::from(norm.as_str()));
+                record_ui_action("set_webcam_resolution", &norm, Some(&u));
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_open_vb_cable_download(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let en = u.get_lang_en();
+            u.set_vb_cable_status_text(SharedString::from(if en {
+                "Downloading free VB-Cable driver..."
+            } else {
+                "Mengunduh driver VB-Cable gratis..."
+            }));
+            let ui_bg = ui_weak.clone();
+            std::thread::spawn(move || {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // 1-Click Automated VB-Cable Installer:
+                // 1) Snapshots current Windows default speaker & mic BEFORE install
+                // 2) Downloads official VBCABLE_Driver_Pack46.zip, extracts & unblocks it
+                // 3) Launches VBCABLE_Setup_x64.exe as Admin (single UAC + Install Driver click)
+                // 4) Automatically restores original Windows default speaker & mic so sound is never hijacked
+                let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class IlAudioRestore {
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] private class MMDeviceEnumerator {}
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator {
+        int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+    }
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice {
+        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, out IntPtr ppInterface);
+        int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+    }
+    [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] private class PolicyConfigClient {}
+    [Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPolicyConfig {
+        int A(string a, out IntPtr b); int B(string a, int b, out IntPtr c); int C(string a);
+        int D(string a, IntPtr b, IntPtr c); int E(string a, int b, out long c, out long d);
+        int F(string a, long b); int G(string a, out IntPtr b); int H(string a, IntPtr b);
+        int I(string a, int b, IntPtr c, out IntPtr d); int J(string a, int b, IntPtr c, IntPtr d);
+        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int role);
+        int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bVisible);
+    }
+    public static string GetDefaultId(int flow) {
+        try {
+            var e = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDevice d;
+            if (e.GetDefaultAudioEndpoint(flow, 0, out d) == 0 && d != null) {
+                string id; if (d.GetId(out id) == 0) return id;
+            }
+        } catch {}
+        return "";
+    }
+    public static void RestoreDefault(string id) {
+        if (string.IsNullOrEmpty(id)) return;
+        try {
+            var c = (IPolicyConfig)new PolicyConfigClient();
+            c.SetDefaultEndpoint(id, 0); c.SetDefaultEndpoint(id, 1); c.SetDefaultEndpoint(id, 2);
+        } catch {}
+    }
+}
+"@
+$prevOut = [IlAudioRestore]::GetDefaultId(0)
+$prevIn  = [IlAudioRestore]::GetDefaultId(1)
+$dir = Join-Path $env:TEMP 'iPhoneLink_VBCable'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$zip = Join-Path $dir 'VBCABLE.zip'
+$url = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
+Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 30
+Expand-Archive -Path $zip -DestinationPath $dir -Force
+Get-ChildItem -Path $dir | Unblock-File -ErrorAction SilentlyContinue
+$setup = Join-Path $dir 'VBCABLE_Setup_x64.exe'
+$p = Start-Process -FilePath $setup -WorkingDirectory $dir -Verb RunAs -PassThru -Wait
+Start-Sleep -Milliseconds 1200
+[IlAudioRestore]::RestoreDefault($prevOut)
+[IlAudioRestore]::RestoreDefault($prevIn)
+"#;
+                let ui_prompt = ui_bg.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u2) = ui_prompt.upgrade() {
+                        u2.set_vb_cable_status_text(SharedString::from(if en {
+                            "Click Install Driver in the popup (audio stays safe)..."
+                        } else {
+                            "Klik Install Driver di jendela (suara PC tetap aman)..."
+                        }));
+                    }
+                });
+                let ok = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let detected = airplay::find_virtual_cable_device().is_some();
+                if !ok && !detected {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", "https://vb-audio.com/Cable/"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u2) = ui_bg.upgrade() {
+                        u2.set_has_virtual_cable(detected);
+                        if detected {
+                            u2.set_vb_cable_status_text(SharedString::from(""));
+                        } else {
+                            u2.set_vb_cable_status_text(SharedString::from(if en {
+                                "Opened VB-Cable download page in browser"
+                            } else {
+                                "Halaman unduh VB-Cable dibuka di browser"
+                            }));
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let pipe_rc = pipeline.clone();
+        let scam_rc = safari_cam.clone();
+        let gpu_c = gpu.clone();
+        let http_port = http_server_port;
+        ui.on_toggle_safari_cam(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let want_on = !u.get_safari_cam_active();
+            let en = u.get_lang_en();
+            if !want_on {
+                if let Some(mut cam) = scam_rc.borrow_mut().take() {
+                    cam.stop();
+                }
+                crate::safari_cam::set_active_cam_url_for_setup(None);
+                if let Some(ref p) = *pipe_rc.borrow() {
+                    let _ = p.set_external_virtual_camera_enabled(false);
+                }
+                u.set_safari_cam_active(false);
+                u.set_webcam_mode_active(false);
+                u.set_has_safari_cam_qr(false);
+                u.set_safari_cam_url(SharedString::from(""));
+                u.set_safari_cam_status_text(SharedString::from(""));
+                record_ui_action("toggle_safari_cam", "active=false", Some(&u));
+                return;
+            }
+
+            let preset = u.get_webcam_resolution().to_string();
+            let lan_now = detect_local_lan_ipv4();
+            let (nv12_pub, rgb_pub) = {
+                let p_borrow = pipe_rc.borrow();
+                let Some(ref p) = *p_borrow else {
+                    u.set_safari_cam_status_text(SharedString::from("Video pipeline not ready"));
+                    return;
+                };
+                if let Err(err) = p.set_external_virtual_camera_enabled(true) {
+                    u.set_safari_cam_active(false);
+                    u.set_webcam_mode_active(false);
+                    u.set_safari_cam_status_text(SharedString::from(err.as_str()));
+                    return;
+                }
+                (p.external_vcam_nv12_publisher(), p.external_vcam_publisher())
+            };
+
+            u.set_has_virtual_cable(airplay::find_virtual_cable_device().is_some());
+            match crate::safari_cam::SafariCamServer::start(
+                &lan_now,
+                http_port,
+                &preset,
+                gpu_c.clone(),
+                nv12_pub,
+                rgb_pub,
+            ) {
+                Ok(cam) => {
+                    let st = cam.status();
+                    crate::safari_cam::set_active_cam_url_for_setup(Some(st.cam_url.clone()));
+                    if let Some((rgba, qw, qh)) = crate::qr_code::render_qr_rgba(&st.cam_url, 5) {
+                        u.set_safari_cam_qr(blurred_rgba_to_image(&rgba, qw, qh));
+                        u.set_has_safari_cam_qr(true);
+                    } else {
+                        u.set_has_safari_cam_qr(false);
+                    }
+                    *scam_rc.borrow_mut() = Some(cam);
+                    u.set_safari_cam_active(true);
+                    u.set_webcam_mode_active(true);
+                    u.set_safari_cam_url(SharedString::from(st.cam_url.as_str()));
+                    u.set_safari_cam_status_text(SharedString::from(if en {
+                        "Scan QR with iPhone Camera (HW H.264 · Cool)"
+                    } else {
+                        "Scan QR pakai Kamera iPhone (HW H.264 · Dingin)"
+                    }));
+                    record_ui_action("toggle_safari_cam", "active=true", Some(&u));
+                }
+                Err(err) => {
+                    if let Some(ref p) = *pipe_rc.borrow() {
+                        let _ = p.set_external_virtual_camera_enabled(false);
+                    }
+                    u.set_safari_cam_active(false);
+                    u.set_webcam_mode_active(false);
+                    u.set_has_safari_cam_qr(false);
+                    u.set_safari_cam_status_text(SharedString::from(err.as_str()));
+                    record_ui_action("toggle_safari_cam_err", &err, Some(&u));
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let scam_rc = safari_cam.clone();
+        ui.on_copy_safari_cam_link(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let url = scam_rc
+                .borrow()
+                .as_ref()
+                .map(|c| c.status().cam_url)
+                .unwrap_or_else(|| u.get_safari_cam_url().to_string());
+            if url.is_empty() {
+                return;
+            }
+            let _ = crate::ocr_engine::write_win32_clipboard(&url);
+            let push_url = url.clone();
+            std::thread::spawn(move || {
+                let _ = iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&push_url);
+            });
+            u.set_safari_cam_status_text(SharedString::from(if u.get_lang_en() {
+                "Camera link copied to PC & iPhone clipboard"
+            } else {
+                "Link kamera disalin ke clipboard PC & iPhone"
+            }));
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let scam_rc = safari_cam.clone();
+        let http_port = http_server_port;
+        ui.on_copy_safari_cam_setup_link(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let url = scam_rc
+                .borrow()
+                .as_ref()
+                .map(|c| c.status().setup_url)
+                .unwrap_or_else(|| format!("http://{}:{http_port}/cam-setup", detect_local_lan_ipv4()));
+            let _ = crate::ocr_engine::write_win32_clipboard(&url);
+            let push_url = url.clone();
+            std::thread::spawn(move || {
+                let _ = iphone_link_apple::physical_stream::set_iphone_pasteboard_text(&push_url);
+            });
+            u.set_safari_cam_status_text(SharedString::from(if u.get_lang_en() {
+                "1-Time Cert Setup link copied! Open in iPhone Safari"
+            } else {
+                "Link Setup Cert 1x disalin! Buka di Safari iPhone"
+            }));
         });
     }
     {
@@ -9925,6 +10334,8 @@ pub fn run_native_ui(
         let ui_weak = ui.as_weak();
         let st_c = state.clone();
         let wd_c = web_dir.clone();
+        let sm_c = stream_mode_shared.clone();
+        let pipe_rc = pipeline.clone();
         ui.on_set_audio_routing(move |route_ss| {
             let route = match route_ss.as_str().trim().to_ascii_lowercase().as_str() {
                 "device" => "device",
@@ -9934,6 +10345,7 @@ pub fn run_native_ui(
             let pc_active = route != "device";
             let bt_active = route == "bluetooth";
             airplay::set_airplay_audio_route_to_pc(pc_active);
+            let mut switched_mode_to_auto = false;
             if let Some(u) = ui_weak.upgrade() {
                 let en = u.get_lang_en();
                 u.set_audio_pc_active(pc_active);
@@ -9941,12 +10353,55 @@ pub fn run_native_ui(
                     u.set_audio_muted(false);
                 }
                 let ap_live = mirror::is_airplay_active();
+                let webcam_on = u.get_webcam_mode_active();
+                // Seamless Audio-to-iPhone Switch:
+                // Apple iOS locks Screen Mirroring audio to AirPlay (`type=96`) while AirPlay stays
+                // connected. In normal use (Webcam Mode OFF), seamlessly hand off AirPlay -> Auto
+                // CoreDevice HEVC over the already-open CoreDevice tunnel (~250 ms, 0 ms HID gap)
+                // so real audio immediately routes back to the iPhone speaker.
+                // When Webcam Mode is ON, keep AirPlay active so iPhone Camera stays unlocked and
+                // drop the PC WaveOut renderer cleanly.
+                if !pc_active && ap_live && !webcam_on {
+                    switched_mode_to_auto = true;
+                    u.set_stream_mode(SharedString::from("auto"));
+                    u.set_is_airplay_session(false);
+                    u.set_is_airplay_standalone(false);
+                    if let Ok(mut g) = sm_c.lock() {
+                        *g = "auto".to_string();
+                    }
+                    if let Some(ref p) = *pipe_rc.borrow() {
+                        p.set_airplay_mode(false);
+                    }
+                    let ui_fb = ui_weak.clone();
+                    std::thread::spawn(move || {
+                        if mirror::switch_airplay_to_coredevice_seamless().is_none() {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(u2) = ui_fb.upgrade() {
+                                    u2.invoke_restart_mirror();
+                                }
+                            });
+                        }
+                    });
+                } else if !pc_active && ap_live && webcam_on {
+                    // AirPlay stays active for Mirror Webcam Mode: open iPhone Control Center
+                    // with a top-right swipe so the user can pick TWS Bluetooth audio in 1 tap.
+                    std::thread::spawn(|| {
+                        let steps = [
+                            iphone_link_apple::hid::TouchStep { contact: true, x: 8800, y: 120, sleep_ms: 14 },
+                            iphone_link_apple::hid::TouchStep { contact: true, x: 8800, y: 900, sleep_ms: 14 },
+                            iphone_link_apple::hid::TouchStep { contact: true, x: 8800, y: 2100, sleep_ms: 14 },
+                            iphone_link_apple::hid::TouchStep { contact: true, x: 8800, y: 3400, sleep_ms: 16 },
+                            iphone_link_apple::hid::TouchStep { contact: false, x: 8800, y: 3400, sleep_ms: 10 },
+                        ];
+                        let _ = iphone_link_apple::hid::dispatch_physical_touch_steps_async(&steps);
+                    });
+                }
                 let ap_audio = airplay::get_airplay_audio_snapshot();
                 let pres = compute_audio_ui_presentation(
                     pc_active,
                     if pc_active { false } else { u.get_audio_muted() },
                     u.get_phase() == "running",
-                    ap_live,
+                    ap_live && !switched_mode_to_auto,
                     ap_audio.active,
                     ap_audio.target_ms,
                     ap_audio.volume,
@@ -9970,6 +10425,8 @@ pub fn run_native_ui(
             };
             let settings_body = if pc_active {
                 format!(r#"{{"audioOut":"{route}","bluetoothA2dp":{bt_active},"audioMuted":false}}"#)
+            } else if switched_mode_to_auto {
+                r#"{"audioOut":"device","bluetoothA2dp":false,"streamMode":"auto"}"#.to_string()
             } else {
                 r#"{"audioOut":"device","bluetoothA2dp":false}"#.to_string()
             };
@@ -11313,9 +11770,9 @@ pub fn run_native_ui(
                             u.set_update_status_text(SharedString::from(st_txt));
                         } else {
                             u.set_update_status_text(SharedString::from(if en {
-                                "iPhone Link v6.0.0 is up to date."
+                                "iPhone Link v6.1.0 is up to date."
                             } else {
-                                "iPhone Link v6.0.0 sudah versi terbaru."
+                                "iPhone Link v6.1.0 sudah versi terbaru."
                             }));
                         }
                     }
@@ -11464,6 +11921,7 @@ pub fn run_native_ui(
         let logo_scale_sync = last_logo_scale_bits.clone();
         let hover_bar_weak = hover_bar_ui.as_ref().map(|b| b.as_weak());
         let settings_win_weak = settings_ui.as_ref().map(|s| s.as_weak());
+        let scam_timer_rc = safari_cam.clone();
         let hover_bar_last_active: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let cap_sync = pointer_captured_hook.clone();
         let cached_startup_enabled = Rc::new(Cell::new(crate::window_dwm::is_start_with_windows_enabled()));
@@ -11477,6 +11935,57 @@ pub fn run_native_ui(
                 &logo_scale_sync,
             );
             let hwnd = hwnd_cell.get();
+
+            // Update Wireless Safari Camera + Mic live telemetry every ~160ms
+            if tick_c.get() % 4 == 0 {
+                if let Some(ref cam) = *scam_timer_rc.borrow() {
+                    let st = cam.status();
+                    let lvl = st.mic_level_pct.min(100) as i32;
+                    if u.get_safari_cam_mic_level() != lvl {
+                        u.set_safari_cam_mic_level(lvl);
+                    }
+                    if st.connected {
+                        let txt = if st.video_live && st.live_width > 0 && st.live_height > 0 {
+                            let codec_tag = if st.codec_label.is_empty() {
+                                "H.264"
+                            } else {
+                                st.codec_label.as_str()
+                            };
+                            let mic_tag = if st.mic_live { " + Mic" } else { "" };
+                            format!(
+                                "Live · {}x{} · {} fps · {}{}",
+                                st.live_width, st.live_height, st.live_fps, codec_tag, mic_tag
+                            )
+                        } else if st.mic_live {
+                            if u.get_lang_en() {
+                                "Live · Audio Only (iPhone Mic -> CABLE Output)".to_string()
+                            } else {
+                                "Aktif · Audio Saja (Mic iPhone -> CABLE Output)".to_string()
+                            }
+                        } else if u.get_lang_en() {
+                            "Connected · starting iPhone studio...".to_string()
+                        } else {
+                            "Terhubung · memulai studio iPhone...".to_string()
+                        };
+                        if u.get_safari_cam_status_text().as_str() != txt {
+                            u.set_safari_cam_status_text(SharedString::from(txt.as_str()));
+                        }
+                    }
+                } else if u.get_safari_cam_mic_level() != 0 {
+                    u.set_safari_cam_mic_level(0);
+                }
+            }
+
+            // Refresh VB-Cable availability live every ~2s while Settings is open (no app restart needed)
+            if is_settings_win_visible() && (tick_c.get() % 50 == 0) {
+                let vc_now = airplay::find_virtual_cable_device().is_some();
+                if u.get_has_virtual_cable() != vc_now {
+                    u.set_has_virtual_cable(vc_now);
+                    if vc_now {
+                        u.set_vb_cable_status_text(SharedString::from(""));
+                    }
+                }
+            }
 
             // Sync standalone Apple System Settings window when open (~240ms throttle, dirty-checked)
             if is_settings_win_visible() && (tick_c.get() % 6 == 0) {
@@ -12003,8 +12512,15 @@ pub fn run_native_ui(
             if effective_phase != "starting" || stage_progress > 0 {
                 u.set_stage_progress(stage_progress);
             }
-            u.set_stage_title(SharedString::from(stage_title));
-            u.set_stage_detail(SharedString::from(stage_detail));
+            let ui_lang = if u.get_lang_en() {
+                crate::i18n::Lang::En
+            } else {
+                crate::i18n::Lang::Id
+            };
+            let loc_stage_title = crate::i18n::translate_dynamic_status(stage_title, ui_lang);
+            let loc_stage_detail = crate::i18n::translate_dynamic_status(stage_detail, ui_lang);
+            u.set_stage_title(SharedString::from(loc_stage_title.as_str()));
+            u.set_stage_detail(SharedString::from(loc_stage_detail.as_str()));
             if !err_str.is_empty() || effective_phase == "running" {
                 let ui_err = if effective_phase == "running" {
                     String::new()
@@ -12020,13 +12536,14 @@ pub fn run_native_ui(
             }
             if effective_stage == "waiting_airplay" {
                 let note_str = snap.note.trim();
-                let sync_detail = if !note_str.is_empty() {
+                let raw_sync_detail = if !note_str.is_empty() {
                     note_str
                 } else {
                     stage_detail.trim()
                 };
-                if !sync_detail.is_empty() {
-                    u.set_connecting_detail(SharedString::from(sync_detail));
+                if !raw_sync_detail.is_empty() {
+                    let loc_sync = crate::i18n::translate_dynamic_status(raw_sync_detail, ui_lang);
+                    u.set_connecting_detail(SharedString::from(loc_sync.as_str()));
                 }
                 let cur_gen = mirror::current_live_session_gen();
                 if cur_gen > 0 && prewarmed_gen_rc.get() != cur_gen {
@@ -12035,8 +12552,8 @@ pub fn run_native_ui(
                         p.prewarm_h264_decoder();
                     }
                 }
-            } else if effective_phase == "starting" && !stage_detail.trim().is_empty() {
-                u.set_connecting_detail(SharedString::from(stage_detail.trim()));
+            } else if effective_phase == "starting" && !loc_stage_detail.trim().is_empty() {
+                u.set_connecting_detail(SharedString::from(loc_stage_detail.trim()));
             }
             u.set_is_airplay_standalone(standalone);
             router_c.update_config(|c| c.airplay_no_hid = standalone);
@@ -12493,6 +13010,10 @@ pub fn run_native_ui(
 
     // Clean teardown in exact creator-thread order (< 300ms deterministic shutdown)
     stop_poller.store(true, Ordering::SeqCst);
+    if let Some(mut cam) = safari_cam.borrow_mut().take() {
+        cam.stop();
+    }
+    crate::safari_cam::set_active_cam_url_for_setup(None);
     *tray_host.borrow_mut() = None;
     sync_active_dcomp_video_layer(None, 0.0, 0.0);
     if let Some(mut p) = pipeline.borrow_mut().take() {
@@ -14177,7 +14698,7 @@ mod tests {
         for needle in [
             "Dukung Kreator di Saweria",
             "Support Creator on Saweria",
-            "iPhone Link v6.0.0 by",
+            "iPhone Link v6.1.0 by",
             "Kelvin Daniyar",
             "https://saweria.co/kelvindaniyar",
             "https://github.com/kelvindaniyar",
@@ -15596,7 +16117,7 @@ mod tests {
             0
         );
         for req in [
-            "iPhone Link v6.0.0 by ",
+            "iPhone Link v6.1.0 by ",
             "Kelvin Daniyar",
             " · GPL-3.0",
             "Dukung Kreator di Saweria",

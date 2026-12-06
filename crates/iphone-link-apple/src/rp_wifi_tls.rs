@@ -5,6 +5,7 @@
 //! SHA-512, HMAC, HKDF, CSPRNG, and AES-128-GCM, plus original pure-Rust
 //! Curve25519 (X25519 & Ed25519) and ChaCha20-Poly1305 for Apple Pair-Verify.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -275,6 +276,7 @@ struct EdPoint {
 }
 
 struct EdParams {
+    d: Fe,
     d2: Fe,
     base: EdPoint,
 }
@@ -293,6 +295,7 @@ fn ed_params() -> &'static EdParams {
             bx = bx.neg();
         }
         EdParams {
+            d,
             d2,
             base: EdPoint {
                 x: bx,
@@ -342,11 +345,43 @@ impl EdPoint {
         y[31] |= (x[0] & 1) << 7;
         y
     }
+
+    /// Strict RFC 8032 Ed25519 point decompression (rejects non-canonical y >= p and -0).
+    fn decompress(bytes: &[u8; 32]) -> Option<Self> {
+        let sign = (bytes[31] >> 7) & 1;
+        let mut y_bytes = *bytes;
+        y_bytes[31] &= 0x7F;
+        // Reject non-canonical y >= p = 2^255 - 19
+        if y_bytes[31] == 0x7F
+            && y_bytes[1..31].iter().all(|&b| b == 0xFF)
+            && y_bytes[0] >= 0xED
+        {
+            return None;
+        }
+        let y = Fe::from_bytes(&y_bytes);
+        let y2 = y.sq();
+        let u = y2.sub(Fe::ONE);
+        let v = ed_params().d.mul(y2).add(Fe::ONE);
+        let mut x = u.mul(v.inv()).sqrt_ed()?;
+        let x_bytes = x.to_bytes();
+        if x_bytes == [0u8; 32] && sign == 1 {
+            return None;
+        }
+        if (x_bytes[0] & 1) != sign {
+            x = x.neg();
+        }
+        Some(Self {
+            x,
+            y,
+            z: Fe::ONE,
+            t: x.mul(y),
+        })
+    }
 }
 
-fn ed_scalar_mul_base(scalar_le: &[u8; 32]) -> EdPoint {
+fn ed_scalar_mul(point: EdPoint, scalar_le: &[u8; 32]) -> EdPoint {
     let mut acc = EdPoint::IDENTITY;
-    let mut cur = ed_params().base;
+    let mut cur = point;
     for byte in scalar_le.iter() {
         for bit in 0..8 {
             if (byte >> bit) & 1 == 1 {
@@ -356,6 +391,10 @@ fn ed_scalar_mul_base(scalar_le: &[u8; 32]) -> EdPoint {
         }
     }
     acc
+}
+
+fn ed_scalar_mul_base(scalar_le: &[u8; 32]) -> EdPoint {
+    ed_scalar_mul(ed_params().base, scalar_le)
 }
 
 // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493 (little-endian u64 limbs)
@@ -421,7 +460,7 @@ fn scalar_mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
     // per-step carry propagation into 8x u64 limbs (512 bits).
     // Previously `prod[i + j] += (k[i] as u128) * (a[j] as u128)` accumulated
     // up to 4 full u128 products without propagating carries, overflowing
-    // u128::MAX (~50%+ of random Ed25519 Pair-Verify handshakes) — panicking
+    // u128::MAX (~50%+ of random Ed25519 Pair-Verify handshakes) - panicking
     // in debug builds and silently wrapping modulo 2^128 in release builds,
     // which produced invalid Ed25519 signatures and caused iPhone to drop
     // AirPlay / RemotePairing on Click #1!
@@ -491,6 +530,50 @@ pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     sig[..32].copy_from_slice(&cap_r);
     sig[32..64].copy_from_slice(&s_bytes);
     sig
+}
+
+/// Constant-time byte-slice equality check (prevents timing leaks on MAC/signature verification).
+#[inline]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Strict RFC 8032 Ed25519 signature verification (`[S]B == R + [k]A`, canonical `S < L`).
+pub fn ed25519_verify(pub_key: &[u8; 32], message: &[u8], sig: &[u8; 64]) -> bool {
+    let mut r_bytes = [0u8; 32];
+    let mut s_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&sig[..32]);
+    s_bytes.copy_from_slice(&sig[32..64]);
+
+    let mut s_lim = [0u64; 4];
+    for i in 0..4 {
+        s_lim[i] = u64::from_le_bytes(s_bytes[i * 8..(i + 1) * 8].try_into().unwrap());
+    }
+    if u256_cmp(&s_lim, &ED_L) != std::cmp::Ordering::Less {
+        return false;
+    }
+
+    let Some(a_pt) = EdPoint::decompress(pub_key) else {
+        return false;
+    };
+    let Some(r_pt) = EdPoint::decompress(&r_bytes) else {
+        return false;
+    };
+
+    let k_hash = sha512_chunks(&[&r_bytes, pub_key, message]);
+    let k_lim = scalar_reduce_512_mod_l(&k_hash);
+    let k_bytes = u256_to_le_bytes(&k_lim);
+
+    let lhs = ed_scalar_mul_base(&s_bytes).encode();
+    let rhs = r_pt.add(ed_scalar_mul(a_pt, &k_bytes)).encode();
+    ct_eq_bytes(&lhs, &rhs)
 }
 
 // ============================================================================
@@ -1568,7 +1651,18 @@ fn read_dns_name(buf: &[u8], mut off: usize) -> String {
     stripped.to_string()
 }
 
-fn parse_mdns_rp_packet(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpoint> {
+fn extract_rp_instance_identifier(owner_name: &str) -> Option<String> {
+    let lower = owner_name.to_ascii_lowercase();
+    let idx = lower.find("._remotepairing")?;
+    let prefix = owner_name[..idx].trim();
+    if prefix.is_empty() || prefix.contains('.') {
+        None
+    } else {
+        Some(prefix.to_string())
+    }
+}
+
+fn parse_mdns_rp_records(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpoint> {
     if buf.len() < 12 {
         return None;
     }
@@ -1599,6 +1693,7 @@ fn parse_mdns_rp_packet(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpo
     }
 
     let mut srv_port = 0u16;
+    let mut srv_is_rp = false;
     let mut a_ip = fallback_ip;
     let mut ident = String::new();
     let mut auth_tag = String::new();
@@ -1608,6 +1703,15 @@ fn parse_mdns_rp_packet(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpo
         if off >= buf.len() {
             break;
         }
+        let owner_name = read_dns_name(buf, off);
+        let owner_lower = owner_name.to_ascii_lowercase();
+        let is_rp_owner = owner_lower.contains("_remotepairing");
+        let is_other_apple_svc = !is_rp_owner
+            && (owner_lower.contains("_apple-mobdev")
+                || owner_lower.contains("_airplay")
+                || owner_lower.contains("_raop")
+                || owner_lower.contains("_companion-link"));
+
         off = skip_name(off)?;
         if off + 10 > buf.len() {
             break;
@@ -1622,16 +1726,35 @@ fn parse_mdns_rp_packet(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpo
         let rdata = &buf[off..off + rdlen];
         off += rdlen;
         match rtype {
-            33 if rdlen >= 6 => {
-                srv_port = u16::from_be_bytes([rdata[4], rdata[5]]);
-                if rdlen > 6 && host_name.is_empty() {
-                    host_name = read_dns_name(buf, rdata_start + 6);
+            33 if rdlen >= 6 && !is_other_apple_svc => {
+                // Prefer explicit `_remotepairing` SRV over generic/unnamed SRV records.
+                if is_rp_owner || !srv_is_rp {
+                    srv_port = u16::from_be_bytes([rdata[4], rdata[5]]);
+                    srv_is_rp = is_rp_owner;
+                    if rdlen > 6 && (host_name.is_empty() || is_rp_owner) {
+                        host_name = read_dns_name(buf, rdata_start + 6);
+                    }
+                }
+                if is_rp_owner && ident.is_empty() {
+                    if let Some(inst) = extract_rp_instance_identifier(&owner_name) {
+                        ident = inst;
+                    }
                 }
             }
             1 if rdlen == 4 => {
-                a_ip = Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]);
+                let cand = Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]);
+                let o = cand.octets();
+                let is_apipa = o[0] == 169 && o[1] == 254;
+                if !cand.is_loopback() && !cand.is_unspecified() && !is_apipa {
+                    a_ip = cand;
+                }
             }
-            16 => {
+            16 if !is_other_apple_svc => {
+                if is_rp_owner && ident.is_empty() {
+                    if let Some(inst) = extract_rp_instance_identifier(&owner_name) {
+                        ident = inst;
+                    }
+                }
                 let mut p = 0usize;
                 while p < rdata.len() {
                     let tl = rdata[p] as usize;
@@ -1639,12 +1762,29 @@ fn parse_mdns_rp_packet(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpo
                     if p + tl > rdata.len() {
                         break;
                     }
-                    let kv = String::from_utf8_lossy(&rdata[p..p + tl]);
-                    if let Some((k, v)) = kv.split_once('=') {
-                        if k == "identifier" {
-                            ident = v.to_string();
-                        } else if k == "authTag" {
-                            auth_tag = v.to_string();
+                    let entry = &rdata[p..p + tl];
+                    if let Some(eq_idx) = entry.iter().position(|&b| b == b'=') {
+                        let k = &entry[..eq_idx];
+                        let v = &entry[eq_idx + 1..];
+                        if k.eq_ignore_ascii_case(b"identifier") {
+                            let s = String::from_utf8_lossy(v).trim().to_string();
+                            if !s.is_empty() {
+                                ident = s;
+                            }
+                        } else if k.eq_ignore_ascii_case(b"authTag") {
+                            // iOS may encode authTag as 8-char ASCII base64 OR 6 raw bytes.
+                            let is_ascii_b64 = !v.is_empty()
+                                && v.iter().all(|b| {
+                                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                                });
+                            if v.len() == 6 && !is_ascii_b64 {
+                                auth_tag = crate::mirror::base64_encode(v);
+                            } else {
+                                let s = String::from_utf8_lossy(v).trim().to_string();
+                                if !s.is_empty() {
+                                    auth_tag = s;
+                                }
+                            }
                         }
                     }
                     p += tl;
@@ -1653,7 +1793,7 @@ fn parse_mdns_rp_packet(buf: &[u8], fallback_ip: Ipv4Addr) -> Option<MdnsRpEndpo
             _ => {}
         }
     }
-    if srv_port > 0 {
+    if srv_port > 0 || (!auth_tag.is_empty() && !a_ip.is_unspecified()) {
         Some(MdnsRpEndpoint {
             ip: a_ip,
             port: srv_port,
@@ -1807,11 +1947,14 @@ pub fn discover_remotepairing_mdns(
     let mut out = Vec::new();
     let mut sockets: Vec<UdpSocket> = Vec::new();
 
-    // Bind one non-blocking UDP socket per active LAN IPv4 adapter so Windows multi-adapter setups
-    // (Wi-Fi + Ethernet + WSL/VPN) always transmit & receive mDNS on the real Wi-Fi LAN!
+    // Bind one non-blocking UDP socket per active LAN IPv4 adapter (excluding loopback, APIPA,
+    // and Tailscale/CGNAT 100.64.0.0/10 virtual adapters) so mDNS always reaches real Wi-Fi LAN.
     for ip_str in crate::wifi::local_ipv4_addresses() {
         if let Ok(local_v4) = ip_str.parse::<Ipv4Addr>() {
-            if local_v4.is_loopback() || (local_v4.octets()[0] == 169 && local_v4.octets()[1] == 254) {
+            let o = local_v4.octets();
+            let is_apipa = o[0] == 169 && o[1] == 254;
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            if local_v4.is_loopback() || is_apipa || is_cgnat {
                 continue;
             }
             if let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(local_v4), 0)) {
@@ -1851,15 +1994,16 @@ pub fn discover_remotepairing_mdns(
         }
     };
 
-    // Adaptive multi-burst cadence catches awake iPhones in < 150 ms AND sleeping DTIM iPhones
-    // waking mid-window (0, 120, 360, 750, 1150 ms).
-    const BURST_SCHEDULE_MS: &[u64] = &[120, 360, 750, 1150];
+    // Adaptive multi-burst cadence catches awake iPhones in < 80 ms AND sleeping DTIM iPhones
+    // waking mid-window (0, 75, 220, 480, 850 ms).
+    const BURST_SCHEDULE_MS: &[u64] = &[75, 220, 480, 850];
     send_burst(&sockets, true);
     let started = Instant::now();
     let effective_timeout_ms = timeout_ms.max(250);
     let deadline = started + Duration::from_millis(effective_timeout_ms);
     let mut next_burst_idx = 0usize;
     let mut verified_found = false;
+    let mut txt_by_ip: HashMap<Ipv4Addr, (String, String)> = HashMap::new();
     let mut buf = [0u8; 4096];
 
     while Instant::now() < deadline {
@@ -1867,7 +2011,7 @@ pub fn discover_remotepairing_mdns(
         while next_burst_idx < BURST_SCHEDULE_MS.len()
             && !verified_found
             && elapsed_ms >= BURST_SCHEDULE_MS[next_burst_idx]
-            && BURST_SCHEDULE_MS[next_burst_idx] + 100 <= effective_timeout_ms
+            && BURST_SCHEDULE_MS[next_burst_idx] + 80 <= effective_timeout_ms
         {
             send_burst(&sockets, next_burst_idx >= 1);
             next_burst_idx += 1;
@@ -1882,7 +2026,59 @@ pub fn discover_remotepairing_mdns(
                             IpAddr::V4(v4) => v4,
                             _ => Ipv4Addr::UNSPECIFIED,
                         };
-                        if let Some(ep) = parse_mdns_rp_packet(&buf[..n], fallback_ip) {
+                        if let Some(mut ep) = parse_mdns_rp_records(&buf[..n], fallback_ip) {
+                            // Merge split SRV and TXT packets emitted separately by iOS mDNSResponder.
+                            if !ep.identifier.is_empty() || !ep.auth_tag.is_empty() {
+                                let entry = txt_by_ip.entry(ep.ip).or_default();
+                                if !ep.identifier.is_empty() {
+                                    entry.0 = ep.identifier.clone();
+                                }
+                                if !ep.auth_tag.is_empty() {
+                                    entry.1 = ep.auth_tag.clone();
+                                }
+                            }
+                            if let Some((cached_id, cached_tag)) = txt_by_ip.get(&ep.ip) {
+                                if ep.identifier.is_empty() && !cached_id.is_empty() {
+                                    ep.identifier = cached_id.clone();
+                                }
+                                if ep.auth_tag.is_empty() && !cached_tag.is_empty() {
+                                    ep.auth_tag = cached_tag.clone();
+                                }
+                            }
+                            if ep.port == 0 {
+                                // TXT-only packet: enrich any already-seen SRV endpoint from the same IP.
+                                let mut matched_idx = None;
+                                for (idx, existing) in out.iter_mut().enumerate() {
+                                    if existing.ip == ep.ip {
+                                        if existing.identifier.is_empty() && !ep.identifier.is_empty() {
+                                            existing.identifier = ep.identifier.clone();
+                                        }
+                                        if existing.auth_tag.is_empty() && !ep.auth_tag.is_empty() {
+                                            existing.auth_tag = ep.auth_tag.clone();
+                                        }
+                                        let ok = alt_irk.is_some_and(|irk| {
+                                            !existing.identifier.is_empty()
+                                                && !existing.auth_tag.is_empty()
+                                                && crate::wifi::auth_tag_matches(
+                                                    irk,
+                                                    &existing.identifier,
+                                                    &existing.auth_tag,
+                                                )
+                                        });
+                                        if ok {
+                                            matched_idx = Some(idx);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(idx) = matched_idx {
+                                    let verified_ep = out.remove(idx);
+                                    out.insert(0, verified_ep);
+                                    verified_found = true;
+                                    break;
+                                }
+                                continue;
+                            }
                             let matched_irk = alt_irk.is_some_and(|irk| {
                                 !ep.identifier.is_empty()
                                     && !ep.auth_tag.is_empty()
@@ -1894,7 +2090,19 @@ pub fn discover_remotepairing_mdns(
                                 verified_found = true;
                                 break;
                             }
-                            if !out.iter().any(|e: &MdnsRpEndpoint| e.ip == ep.ip && e.port == ep.port) {
+                            if let Some(existing) =
+                                out.iter_mut().find(|e| e.ip == ep.ip && e.port == ep.port)
+                            {
+                                if existing.identifier.is_empty() && !ep.identifier.is_empty() {
+                                    existing.identifier = ep.identifier;
+                                }
+                                if existing.auth_tag.is_empty() && !ep.auth_tag.is_empty() {
+                                    existing.auth_tag = ep.auth_tag;
+                                }
+                                if existing.host_name.is_empty() && !ep.host_name.is_empty() {
+                                    existing.host_name = ep.host_name;
+                                }
+                            } else {
                                 out.push(ep);
                             }
                         }
@@ -3398,23 +3606,23 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
     let record = crate::wifi::find_record(udid)
         .or_else(|| crate::wifi::all_records().into_iter().next())
         .ok_or_else(|| {
-            "Record RemotePairing Wi-Fi (remote_<udid>.plist) belum ditemukan; colokkan kabel USB sekali lalu klik 'Atur Wi-Fi'.".to_string()
+            "Wi-Fi RemotePairing record (remote_<udid>.plist) not found. Connect USB once and click 'Set up Wi-Fi'.".to_string()
         })?;
     if record.private_key.len() != 32 {
-        return Err("Record private_key Ed25519 tidak valid (bukan 32 byte).".into());
+        return Err("Invalid Ed25519 private_key record (expected 32 bytes).".into());
     }
     let mut ed_seed = [0u8; 32];
     ed_seed.copy_from_slice(&record.private_key);
 
-    // Step 1: Clean Previous Socket Guard — let iOS `remoted` finish tearing down prior tunnel
+    // Step 1: Minimal Previous Socket Guard - brief 40 ms settle only if stopped < 120 ms ago
     let last_end = LAST_WIFI_SESSION_END_MS.load(Ordering::SeqCst);
     let elapsed_since_last_end_ms = if last_end > 0 {
         Some(now_epoch_ms().saturating_sub(last_end))
     } else {
         None
     };
-    if elapsed_since_last_end_ms.is_some_and(|el| el < 300) {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    if elapsed_since_last_end_ms.is_some_and(|el| el < 120) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
     let host_name = crate::wifi::local_hostname();
@@ -3435,33 +3643,85 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
     let mut effective_hint = if !hint_ip.trim().is_empty() {
         Some(hint_ip.trim().to_string())
     } else {
-        cached_ip
+        cached_ip.clone()
     };
 
-    let mut last_err = String::from("Perangkat iPhone tidak ditemukan di Wi-Fi (_remotepairing._tcp.local.).");
+    // Fast pre-flight: when we already have a hint IP, run usbmuxd Network IP lookup
+    // CONCURRENTLY with Round 1 instead of blocking serially for up to 150 ms.
+    let mut usbmux_confirmed_ip = false;
+    let mut usbmux_ip_handle: Option<tokio::task::JoinHandle<Option<(String, String)>>> = None;
+    if effective_hint.is_none() {
+        if let Some((_, live_mux_ip)) =
+            crate::wifi::usbmux_network_ip_fast(Some(&record.udid), 140).await
+        {
+            usbmux_confirmed_ip = true;
+            effective_hint = Some(live_mux_ip.clone());
+            crate::wifi::update_device_wifi_state(
+                &record.udid,
+                Some(true),
+                Some(&live_mux_ip),
+                false,
+                None,
+                None,
+                false,
+                true,
+                None,
+            );
+            crate::diag_log::record("wifi_fast", "round1_usbmux_ip_hit");
+        }
+    } else {
+        let u_mux = record.udid.clone();
+        usbmux_ip_handle = Some(tokio::spawn(async move {
+            crate::wifi::usbmux_network_ip_fast(Some(&u_mux), 120).await
+        }));
+    }
 
-    // Background DarkWake poke: if we have a cached IP and are NOT right after a clean stop,
-    // immediately poke Apple Lockdown (:62078) concurrently with Round 1 mDNS so an idle/screen-off
+    let mut last_err = String::from("iPhone not found on Wi-Fi (_remotepairing._tcp.local.).");
+
+    // Background DarkWake poke: if we have a target IP and are NOT right after a clean stop,
+    // immediately poke Apple Lockdown (:62078) concurrently with Round 1 so an idle/screen-off
     // iPhone wakes its Wi-Fi radio and `remoted` without adding latency to already-awake phones.
     let mut lockdown_wake_handle: Option<tokio::task::JoinHandle<bool>> =
         if elapsed_since_last_end_ms.is_none_or(|el| el >= FAST_WIFI_POST_STOP_SKIP_CACHED_PORT_WINDOW_MS)
         {
             effective_hint.clone().map(|hip| {
                 let u = record.udid.clone();
-                tokio::task::spawn_blocking(move || wake_idle_iphone_lockdown(&hip, Some(&u), 1_800))
+                tokio::task::spawn_blocking(move || wake_idle_iphone_lockdown(&hip, Some(&u), 900))
             })
         } else {
             None
         };
     let mut lockdown_confirmed_alive = false;
 
-    // Step 2 & 3: Adaptive 4-Round Resilient Connect Loop —
-    // Round 1 stays fast (< 200 ms when awake via alt_irk early-break).
-    // Rounds 2-4 handle deeply idle/screen-off iPhones: await Lockdown :62078 DarkWake poke,
-    // rediscover DHCP-rotated IP via usbmux/ARP if needed, and retry mDNS + wake-aware cached port.
-    const ROUND_MDNS_BUDGETS_MS: [u64; 4] = [650, 1_200, 1_500, 1_500];
+    // Step 2 & 3: Adaptive 4-Round Resilient Connect Loop -
+    // Round 1 ALWAYS races direct port (49152 + cached_port) concurrently with mDNS (< 250 ms awake,
+    // even immediately after a prior session stop). Rounds 2-4 handle idle wake / DHCP rotation.
+    const ROUND_MDNS_BUDGETS_MS: [u64; 4] = [300, 700, 1_000, 1_200];
     for round in 1..=4u8 {
+        let mut round2_ip_changed = false;
         if round == 2 {
+            // Check concurrent usbmuxd IP result first (instant if DHCP rotated).
+            if let Some(mh) = usbmux_ip_handle.take() {
+                if let Ok(Some((_, live_mux_ip))) = mh.await {
+                    usbmux_confirmed_ip = true;
+                    if effective_hint.as_deref() != Some(live_mux_ip.as_str()) {
+                        round2_ip_changed = true;
+                        effective_hint = Some(live_mux_ip.clone());
+                        crate::wifi::update_device_wifi_state(
+                            &record.udid,
+                            Some(true),
+                            Some(&live_mux_ip),
+                            false,
+                            None,
+                            None,
+                            false,
+                            true,
+                            None,
+                        );
+                        crate::diag_log::record("wifi_fast", "round2_usbmux_ip_hit");
+                    }
+                }
+            }
             // Collect the concurrent Lockdown wake result from Round 1 (or rediscover IP on DHCP rotation).
             if let Some(h) = lockdown_wake_handle.take() {
                 lockdown_confirmed_alive = h.await.unwrap_or(false);
@@ -3470,34 +3730,38 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
                     &format!("round2_lockdown_poke alive={lockdown_confirmed_alive}"),
                 );
             }
-            if !lockdown_confirmed_alive {
+            if !lockdown_confirmed_alive && !round2_ip_changed {
+                let prev_hint = effective_hint.clone();
                 let u_clone = record.udid.clone();
                 if let Ok(Some(fresh_lan_ip)) = tokio::task::spawn_blocking(move || {
-                    crate::wifi::discover_iphone_ip_on_lan(Some(&u_clone), 650)
+                    crate::wifi::discover_iphone_ip_on_lan(Some(&u_clone), 450)
                 })
                 .await
                 {
-                    effective_hint = Some(fresh_lan_ip.clone());
+                    if prev_hint.as_deref() != Some(fresh_lan_ip.as_str()) {
+                        round2_ip_changed = true;
+                    }
+                    effective_hint = Some(fresh_lan_ip);
                     lockdown_confirmed_alive = true;
                     crate::diag_log::record("wifi_wake", "round2_lan_rediscovered");
                 }
             }
-            if lockdown_confirmed_alive {
-                // Give iOS `remoted` a brief window to re-advertise `_remotepairing._tcp.local.` after DarkWake.
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            if lockdown_confirmed_alive && !round2_ip_changed && !usbmux_confirmed_ip {
+                // Brief window for iOS `remoted` to re-advertise after DarkWake on the same IP.
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         } else if round == 4 {
             if let Some(ref hip) = effective_hint {
                 let hip_c = hip.clone();
                 let u_c = record.udid.clone();
                 let poked = tokio::task::spawn_blocking(move || {
-                    wake_idle_iphone_lockdown(&hip_c, Some(&u_c), 2_000)
+                    wake_idle_iphone_lockdown(&hip_c, Some(&u_c), 1_500)
                 })
                 .await
                 .unwrap_or(false);
                 if poked {
                     lockdown_confirmed_alive = true;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
                 }
             }
         }
@@ -3514,39 +3778,77 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
             )
         });
 
-        // Fast-path Round 1 race: when we have a cached IP + port (and are not inside the
-        // 12 s post-stop teardown window), connect directly to `cached_ip:cached_port` IN PARALLEL
-        // with mDNS discovery. If the cached port answers (e.g. awake or pre-warmed iPhone 11),
-        // we connect in ~30-80 ms instead of waiting 650 ms for mDNS!
-        let mut raced_cached_addr: Option<SocketAddr> = None;
-        if round == 1
-            && elapsed_since_last_end_ms
-                .is_none_or(|el| el >= FAST_WIFI_POST_STOP_SKIP_CACHED_PORT_WINDOW_MS)
-        {
-            if let (Some(ref hip), Some(cp)) = (&effective_hint, cached_port) {
-                if let Ok(parsed_ip) = hip.parse::<IpAddr>() {
-                    let cached_sa = SocketAddr::new(parsed_ip, cp);
-                    raced_cached_addr = Some(cached_sa);
-                    match connect_real_rp_single(cached_sa, &ed_seed, &host_id, 360).await {
-                        Ok(tun) => {
-                            crate::diag_log::record("wifi_fast", "round1_cached_port_hit");
-                            crate::wifi::update_device_wifi_state(
-                                &record.udid,
-                                Some(true),
-                                Some(&tun.resolved_ip),
-                                false,
-                                None,
-                                None,
-                                false,
-                                true,
-                                Some(tun.resolved_port),
-                            );
-                            return Ok(tun);
-                        }
-                        Err(e) => {
-                            last_err = format!("round 1 fast ({cached_sa}): {e}");
+        // Concurrent direct-connect fast path (races IN PARALLEL with mDNS discovery):
+        // - Round 1: ALWAYS try default `49152` AND `cached_port` (if distinct) immediately so
+        //   both cold start AND post-stop/AirPlay reconnects finish in ~200 ms without waiting for mDNS.
+        // - Round 2 (after IP rediscovery or DarkWake): immediately race `<fresh_ip>:49152`.
+        let outside_post_stop = elapsed_since_last_end_ms
+            .is_none_or(|el| el >= FAST_WIFI_POST_STOP_SKIP_CACHED_PORT_WINDOW_MS);
+        let mut fast_race_addrs: Vec<(SocketAddr, u64)> = Vec::new();
+        if let Some(ref hip) = effective_hint {
+            if let Ok(parsed_ip) = hip.parse::<IpAddr>() {
+                if round == 1 {
+                    fast_race_addrs.push((SocketAddr::new(parsed_ip, 49152), 400));
+                    if let Some(cp) = cached_port.filter(|&p| p != 49152) {
+                        fast_race_addrs.push((SocketAddr::new(parsed_ip, cp), 400));
+                    }
+                } else if round == 2 && (round2_ip_changed || lockdown_confirmed_alive) {
+                    fast_race_addrs.push((SocketAddr::new(parsed_ip, 49152), 550));
+                    if outside_post_stop {
+                        if let Some(cp) = cached_port.filter(|&p| p != 49152) {
+                            fast_race_addrs.push((SocketAddr::new(parsed_ip, cp), 550));
                         }
                     }
+                }
+            }
+        }
+        let raced_addrs: Vec<SocketAddr> = fast_race_addrs.iter().map(|(a, _)| *a).collect();
+        if !fast_race_addrs.is_empty() {
+            let fast_res = match fast_race_addrs.as_slice() {
+                [(a0, t0)] => connect_real_rp_single(*a0, &ed_seed, &host_id, *t0).await,
+                [(a0, t0), (a1, t1), ..] => {
+                    let f0 = connect_real_rp_single(*a0, &ed_seed, &host_id, *t0);
+                    let f1 = connect_real_rp_single(*a1, &ed_seed, &host_id, *t1);
+                    tokio::pin!(f0);
+                    tokio::pin!(f1);
+                    tokio::select! {
+                        r0 = &mut f0 => match r0 {
+                            Ok(tun) => Ok(tun),
+                            Err(_) => f1.await,
+                        },
+                        r1 = &mut f1 => match r1 {
+                            Ok(tun) => Ok(tun),
+                            Err(_) => f0.await,
+                        },
+                    }
+                }
+                [] => unreachable!(),
+            };
+            match fast_res {
+                Ok(tun) => {
+                    crate::diag_log::record(
+                        "wifi_fast",
+                        if round == 1 {
+                            "round1_direct_port_hit"
+                        } else {
+                            "round2_direct_port_hit"
+                        },
+                    );
+                    crate::wifi::update_device_wifi_state(
+                        &record.udid,
+                        Some(true),
+                        Some(&tun.resolved_ip),
+                        false,
+                        None,
+                        None,
+                        false,
+                        true,
+                        Some(tun.resolved_port),
+                    );
+                    return Ok(tun);
+                }
+                Err(e) => {
+                    last_err = format!("round {round} fast: {e}");
                 }
             }
         }
@@ -3643,8 +3945,7 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
                     && lockdown_confirmed_alive
                     && cached_port.is_some()
                     && verified_eps.is_empty()
-                    && elapsed_since_last_end_ms
-                        .is_none_or(|el| el >= FAST_WIFI_POST_STOP_SKIP_CACHED_PORT_WINDOW_MS);
+                    && outside_post_stop;
                 if allow_round1_cached || allow_round2_wake_cached {
                     if let Some(cp) = cached_port {
                         let sa = SocketAddr::new(parsed_ip, cp);
@@ -3653,7 +3954,7 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
                         } else {
                             rp_tcp_connect_timeout_ms(true)
                         };
-                        if raced_cached_addr != Some(sa) && !targets.iter().any(|(a, _, _)| *a == sa) {
+                        if !raced_addrs.contains(&sa) && !targets.iter().any(|(a, _, _)| *a == sa) {
                             targets.push((sa, true, tmo));
                         }
                     }
@@ -3665,7 +3966,9 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
                     } else {
                         rp_tcp_connect_timeout_ms(true)
                     };
-                    if !targets.iter().any(|(a, _, _)| *a == fallback_sa) {
+                    if !raced_addrs.contains(&fallback_sa)
+                        && !targets.iter().any(|(a, _, _)| *a == fallback_sa)
+                    {
                         targets.push((fallback_sa, true, fb_tmo));
                     }
                 }
@@ -3694,15 +3997,15 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
             }
         }
         if round < 4 {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
     Err(last_err)
 }
 
 /// One-shot lightweight background Wi-Fi pre-warm triggered on app launch (zero recurring polls).
-/// Sends a single Lockdown `:62078` DarkWake nudge to the cached iPhone IP and refreshes the
-/// `_remotepairing._tcp.local.` port into `wifi_state.json` so pressing Enter connects in <100 ms.
+/// Checks usbmuxd Network IP first, sends a single Lockdown `:62078` DarkWake nudge to the iPhone IP,
+/// and refreshes the `_remotepairing._tcp.local.` port into `wifi_state.json`.
 pub fn spawn_wifi_launch_prewarm() {
     static PREWARM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if PREWARM_RUNNING
@@ -3725,13 +4028,30 @@ pub fn spawn_wifi_launch_prewarm() {
                 return;
             };
             let cached = crate::wifi::get_device_wifi_state(&record.udid);
-            let hint_ip = cached
+            let cached_ip = cached
                 .get("last_ip")
                 .or_else(|| cached.get("lastIp"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let mux_ip = crate::wifi::usbmux_network_ip_fast_sync(Some(&record.udid), 150);
+            if let Some(ref fresh_ip) = mux_ip {
+                if cached_ip.as_deref() != Some(fresh_ip.as_str()) {
+                    crate::wifi::update_device_wifi_state(
+                        &record.udid,
+                        Some(true),
+                        Some(fresh_ip),
+                        false,
+                        None,
+                        None,
+                        false,
+                        true,
+                        None,
+                    );
+                }
+            }
+            let hint_ip = mux_ip.or(cached_ip);
             if let Some(ref ip) = hint_ip {
                 let _ = wake_idle_iphone_lockdown(ip, Some(&record.udid), 900);
             }

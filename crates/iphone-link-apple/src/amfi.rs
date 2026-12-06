@@ -475,8 +475,8 @@ pub fn unlock_developer_mode_menu(
         } else if arm_enable && enable_ok {
             (
                 "revealed_prompt_reboot",
-                "Berhasil! Perintah Developer Mode terkirim — periksa layar iPhone untuk restart & konfirmasi Nyalakan (Turn On), atau buka Settings -> Privacy & Security -> Developer Mode.",
-                "Success! Developer Mode prompt sent — restart your iPhone and tap Turn On when prompted, or open Settings -> Privacy & Security -> Developer Mode.",
+                "Berhasil! Perintah Developer Mode terkirim - periksa layar iPhone untuk restart & konfirmasi Nyalakan (Turn On), atau buka Settings -> Privacy & Security -> Developer Mode.",
+                "Success! Developer Mode prompt sent - restart your iPhone and tap Turn On when prompted, or open Settings -> Privacy & Security -> Developer Mode.",
             )
         } else {
             (

@@ -1,7 +1,7 @@
 //! WinRT Multi-Frame OCR Engine, Dual-Candidate Image Pre-Processor,
 //! Bidirectional Stitcher (Golden Rules 1-3), & Win32 Clipboard FFI.
 //!
-//! 100% Pure Native Rust — ZERO PowerShell / ZERO Python subprocesses.
+//! 100% Pure Native Rust - ZERO PowerShell / ZERO Python subprocesses.
 //! Provides:
 //! - PILAR 1: Pixel-level AssistiveTouch Non-Destructive Masker, Dark Balloon
 //!   `[ AutoFill | Paste ]` Masker, Yellow/Blue Selection Highlight Scanner (+4 handle weight),
@@ -2753,7 +2753,7 @@ fn restore_initial_i_to_l(input: &str) -> String {
 
 fn replace_merak_jakarta_dash(input: &str) -> String {
     let mut out = input.to_string();
-    for bad in ["Merak-Jakarta", "Merak—Jakarta", "Merak\u{FFFD}Jakarta"] {
+    for bad in ["Merak-Jakarta", "Merak\u{2014}Jakarta", "Merak\u{FFFD}Jakarta"] {
         out = out.replace(bad, "Merak\u{2013}Jakarta");
     }
     out
@@ -3219,7 +3219,7 @@ pub fn strip_top_unselected_debris(lines: &[String]) -> Vec<String> {
         if first.chars().count() >= 2
             && first
                 .chars()
-                .all(|c| matches!(c, '-' | '—' | '–' | '_' | '='))
+                .all(|c| matches!(c, '-' | '\u{2014}' | '–' | '_' | '='))
         {
             start += 1;
             continue;
@@ -6217,7 +6217,7 @@ pub fn recognize_data_url_for_link_grab(data_url: &str) -> Vec<String> {
         }
 
         if let Some((strip, sw, sh)) = crop_band_rgba(band, bw, bh, min_y, max_y) {
-            // Pass A (primary): 2x Gentle-Crisp Contrast (1.40x) — keeps 0/O & I/1 edges razor sharp
+            // Pass A (primary): 2x Gentle-Crisp Contrast (1.40x) - keeps 0/O & I/1 edges razor sharp
             // on both Dark Liquid Glass (iOS 27.2) and classic Spotlight pills!
             let (up_con, uw2, uh2) = upscale_2x_bilinear_with_factor_rgba(&strip, sw, sh, 1.40);
             if uw2 > 0 && uh2 > 0 {

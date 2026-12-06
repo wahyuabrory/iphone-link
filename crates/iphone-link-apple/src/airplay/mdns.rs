@@ -46,18 +46,33 @@ fn is_usable_lan_ipv4(v4: Ipv4Addr) -> bool {
 }
 
 /// Returns active non-loopback, non-APIPA, non-Tailscale LAN IPv4 addresses suitable for mDNS.
+/// Prioritizes the primary default-route Wi-Fi/Ethernet adapter and drops isolated virtual
+/// adapters (VirtualBox host-only `192.168.56.x`, WSL/Docker/Hyper-V `172.16-31.x.x`) whenever
+/// a real routed LAN adapter is present so iOS never stalls TCP SYN against an unreachable vNIC.
 pub fn collect_active_lan_ipv4s() -> Vec<Ipv4Addr> {
     if crate::connection::is_loopback_only_test_mode() {
         return vec![Ipv4Addr::LOCALHOST];
     }
-    let mut ips = Vec::new();
+    let mut primary_routed = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = local.ip() {
+                        if is_usable_lan_ipv4(v4) && !primary_routed.contains(&v4) {
+                            primary_routed.push(v4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut ips = primary_routed.clone();
     let probe_targets = [
         "192.168.1.1:80",
         "192.168.0.1:80",
         "10.0.0.1:80",
         "172.16.0.1:80",
-        "8.8.8.8:80",
-        "1.1.1.1:80",
     ];
     for target in probe_targets {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
@@ -72,20 +87,46 @@ pub fn collect_active_lan_ipv4s() -> Vec<Ipv4Addr> {
             }
         }
     }
-    for v4 in crate::wifi_discovery::get_host_local_ips() {
-        if is_usable_lan_ipv4(v4) && !ips.contains(&v4) {
-            ips.push(v4);
+    for ip_str in crate::wifi::local_ipv4_addresses() {
+        if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+            if is_usable_lan_ipv4(v4) && !ips.contains(&v4) {
+                ips.push(v4);
+            }
         }
     }
-    // Put 192.168.x.x Wi-Fi LAN adapters ahead of secondary RFC1918 virtual subnets.
+    // Filter out common virtual host-only subnets (VirtualBox 192.168.56.x, WSL/Hyper-V/Docker
+    // 172.16-31.x.x) when we already found at least one real primary-routed LAN IP.
+    if !primary_routed.is_empty() {
+        let filtered: Vec<Ipv4Addr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| {
+                if primary_routed.contains(ip) {
+                    return true;
+                }
+                let o = ip.octets();
+                let is_vbox = o[0] == 192 && o[1] == 168 && o[2] == 56;
+                let is_virtual_172 = o[0] == 172 && (16..=31).contains(&o[1]);
+                !is_vbox && !is_virtual_172
+            })
+            .collect();
+        if !filtered.is_empty() {
+            ips = filtered;
+        }
+    }
+    // Always keep the default-route LAN IP first, followed by 192.168.x.x, 10.x.x.x, 172.x.x.x.
     ips.sort_by_key(|ip| {
-        let o = ip.octets();
-        if o[0] == 192 && o[1] == 168 {
+        if primary_routed.contains(ip) {
             0u8
-        } else if o[0] == 10 {
-            1u8
         } else {
-            2u8
+            let o = ip.octets();
+            if o[0] == 192 && o[1] == 168 {
+                1u8
+            } else if o[0] == 10 {
+                2u8
+            } else {
+                3u8
+            }
         }
     });
     ips
@@ -450,6 +491,17 @@ pub struct MdnsAdvertiser {
 
 impl MdnsAdvertiser {
     pub fn start(info: &ReceiverInfo<'_>, port: u16) -> Result<Self, String> {
+        Self::start_with_peer_hint(info, port, None)
+    }
+
+    /// Starts mDNS advertising for `_airplay._tcp.local.` and `_raop._tcp.local.`.
+    /// When `peer_hint_ip` is provided, initial announce bursts also unicast to `<peer_ip>:5353`
+    /// so iOS learns the receiver immediately without waiting for Wi-Fi DTIM multicast delivery.
+    pub fn start_with_peer_hint(
+        info: &ReceiverInfo<'_>,
+        port: u16,
+        peer_hint_ip: Option<Ipv4Addr>,
+    ) -> Result<Self, String> {
         if crate::connection::is_loopback_only_test_mode() {
             return Ok(Self {
                 stop: Arc::new(AtomicBool::new(true)),
@@ -461,10 +513,13 @@ impl MdnsAdvertiser {
         let goodbye_pkt = build_announcement_packet(info, port, &ips, true);
         let receiver_name = info.name.to_string();
         let host_fqdn = neutral_hostname(&info.id.mac_compact());
+        let peer_unicast = peer_hint_ip
+            .filter(|ip| is_usable_lan_ipv4(*ip))
+            .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, MDNS_PORT)));
 
         let sock = bind_mdns_socket(&ips).or_else(|_| UdpSocket::bind("0.0.0.0:0"))
             .map_err(|e| format!("mDNS socket bind failed: {e}"))?;
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(30)));
+        let _ = sock.set_nonblocking(true);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
@@ -473,7 +528,15 @@ impl MdnsAdvertiser {
             .name("airplay-mdns".into())
             .spawn(move || {
                 let mcast_target = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
-                send_multicast_all_ifaces(&sock, &announce_pkt, &ips, mcast_target);
+                let emit_announce = |s: &UdpSocket, pkt: &[u8], unicast_too: bool| {
+                    send_multicast_all_ifaces(s, pkt, &ips, mcast_target);
+                    if unicast_too {
+                        if let Some(u_dst) = peer_unicast {
+                            let _ = s.send_to(pkt, u_dst);
+                        }
+                    }
+                };
+                emit_announce(&sock, &announce_pkt, true);
 
                 let mut buf = [0u8; 2048];
                 let mut burst_sent = 1u8;
@@ -481,40 +544,56 @@ impl MdnsAdvertiser {
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     let burst_interval_ms = match burst_sent {
-                        1 => 40,
-                        2 => 100,
-                        3 => 220,
+                        1 => 20,
+                        2 => 55,
+                        3 => 120,
                         _ => 0,
                     };
                     if burst_interval_ms > 0
                         && last_announce.elapsed() >= Duration::from_millis(burst_interval_ms)
                     {
-                        send_multicast_all_ifaces(&sock, &announce_pkt, &ips, mcast_target);
+                        emit_announce(&sock, &announce_pkt, true);
                         burst_sent += 1;
                         last_announce = Instant::now();
                     } else if burst_sent >= 4 && last_announce.elapsed() >= Duration::from_secs(2) {
-                        send_multicast_all_ifaces(&sock, &announce_pkt, &ips, mcast_target);
+                        emit_announce(&sock, &announce_pkt, false);
                         last_announce = Instant::now();
                     }
 
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, src)) if n >= 12 => {
-                            let (should_reply, unicast) =
-                                inspect_mdns_query(&buf[..n], &receiver_name, &host_fqdn);
-                            if should_reply {
-                                send_multicast_all_ifaces(&sock, &announce_pkt, &ips, mcast_target);
-                                if unicast || src.port() != MDNS_PORT {
-                                    let _ = sock.send_to(&announce_pkt, src);
+                    let mut got_any = false;
+                    loop {
+                        match sock.recv_from(&mut buf) {
+                            Ok((n, src)) if n >= 12 => {
+                                got_any = true;
+                                let (should_reply, unicast) =
+                                    inspect_mdns_query(&buf[..n], &receiver_name, &host_fqdn);
+                                if should_reply {
+                                    send_multicast_all_ifaces(
+                                        &sock,
+                                        &announce_pkt,
+                                        &ips,
+                                        mcast_target,
+                                    );
+                                    if unicast || src.port() != MDNS_PORT {
+                                        let _ = sock.send_to(&announce_pkt, src);
+                                    }
                                 }
                             }
+                            Ok(_) => {
+                                got_any = true;
+                            }
+                            Err(_) => break,
                         }
-                        _ => {}
+                    }
+                    if !got_any {
+                        let poll_ms = if burst_sent < 4 { 10 } else { 12 };
+                        let _ = super::wait_udp_readable(&sock, poll_ms);
                     }
                 }
 
                 // RFC 6762 Goodbye packets (TTL=0) across all active LAN interfaces
                 send_multicast_all_ifaces(&sock, &goodbye_pkt, &ips, mcast_target);
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(3));
                 send_multicast_all_ifaces(&sock, &goodbye_pkt, &ips, mcast_target);
             })
             .map_err(|e| format!("mDNS thread spawn failed: {e}"))?;
@@ -523,6 +602,10 @@ impl MdnsAdvertiser {
             stop,
             thread: Some(thread),
         })
+    }
+
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     pub fn stop(&mut self) {

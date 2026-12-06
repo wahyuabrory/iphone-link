@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "iphone-link-apple"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "idevice 0.1.68",
  "iphone-link-audio",
@@ -2569,16 +2569,19 @@ dependencies = [
 
 [[package]]
 name = "iphone-link-audio"
-version = "6.0.0"
+version = "6.1.0"
 
 [[package]]
 name = "iphone-link-desktop"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "iphone-link-apple",
  "iphone-link-audio",
  "iphone-link-video",
  "png",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "slint",
  "slint-build",
@@ -2587,11 +2590,11 @@ dependencies = [
 
 [[package]]
 name = "iphone-link-vcam"
-version = "6.0.0"
+version = "6.1.0"
 
 [[package]]
 name = "iphone-link-video"
-version = "6.0.0"
+version = "6.1.0"
 
 [[package]]
 name = "itertools"
@@ -4391,6 +4394,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki 0.103.17",
  "subtle",

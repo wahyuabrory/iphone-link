@@ -15,22 +15,56 @@ pub mod pair;
 pub mod rtsp;
 pub mod server;
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::win_cng::sha512_chunks;
 
+/// Securely overwrites sensitive key/secret material with zeros using volatile writes
+/// plus a compiler fence so the optimizer cannot elide scrubbing on Drop.
+#[inline]
+pub(crate) fn secure_zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Returns `true` only for loopback, RFC 1918 private LAN, link-local, CGNAT, or IPv6 ULA peers.
+#[inline]
+pub(crate) fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_lan_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xFE00) == 0xFC00
+                || (v6.segments()[0] & 0xFFC0) == 0xFE80
+        }
+    }
+}
+
 pub use audio::{
-    apply_live_audio_config, compute_airplay_audio_targets, get_airplay_audio_buffer_preset,
-    get_airplay_audio_output_device, get_airplay_audio_snapshot, get_airplay_audio_volume,
-    is_airplay_audio_lipsync_enabled, is_airplay_audio_muted, is_airplay_audio_route_to_pc,
-    list_windows_audio_output_devices, mark_airplay_audio_inactive, reset_airplay_audio_stats,
-    set_airplay_audio_muted, set_airplay_audio_output_device, set_airplay_audio_route_to_pc,
-    AirPlayAudioJitterQueue, AirPlayAudioSnapshot, SmoothGainRamp,
-    DEFAULT_AUDIO_OUTPUT_DEVICE_LABEL,
+    apply_live_audio_config, compute_airplay_audio_targets, find_virtual_cable_device,
+    get_airplay_audio_buffer_preset, get_airplay_audio_output_device, get_airplay_audio_snapshot,
+    get_airplay_audio_volume, is_airplay_audio_lipsync_enabled, is_airplay_audio_muted,
+    is_airplay_audio_route_to_pc, list_windows_audio_output_devices, mark_airplay_audio_inactive,
+    reset_airplay_audio_stats, set_airplay_audio_muted, set_airplay_audio_output_device,
+    set_airplay_audio_route_to_pc, AirPlayAudioJitterQueue, AirPlayAudioSnapshot, SmoothGainRamp,
+    VirtualCableAudioSink, DEFAULT_AUDIO_OUTPUT_DEVICE_LABEL,
 };
 pub use identity::{AirPlayIdentity, DEFAULT_RECEIVER_NAME};
-pub use info::DEFAULT_PORT;
+pub use info::{get_airplay_display_preset, set_airplay_resolution_preset, DEFAULT_PORT};
 pub use server::AirPlayServer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +249,59 @@ pub(crate) fn disable_udp_connreset(sock: &std::net::UdpSocket) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn disable_udp_connreset(_sock: &std::net::UdpSocket) -> bool {
     true
+}
+
+/// Tunes an AirPlay UDP socket for Wi-Fi stability: large kernel receive/send buffers
+/// (absorbing Wi-Fi micro-bursts without silent OS drops) and DSCP WMM QoS (`IP_TOS`).
+#[cfg(windows)]
+pub(crate) fn configure_low_latency_udp(
+    sock: &std::net::UdpSocket,
+    rcv_buf_bytes: i32,
+    snd_buf_bytes: i32,
+    dscp_tos: i32,
+) {
+    use std::os::windows::io::AsRawSocket;
+
+    const IPPROTO_IP: i32 = 0;
+    const IP_TOS: i32 = 3;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+
+    let raw = sock.as_raw_socket() as usize;
+    unsafe {
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&rcv_buf_bytes as *const i32).cast(),
+            4,
+        );
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            (&snd_buf_bytes as *const i32).cast(),
+            4,
+        );
+        if dscp_tos > 0 {
+            let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, (&dscp_tos as *const i32).cast(), 4);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn configure_low_latency_udp(
+    _sock: &std::net::UdpSocket,
+    _rcv_buf_bytes: i32,
+    _snd_buf_bytes: i32,
+    _dscp_tos: i32,
+) {
 }
 
 // ============================================================================
@@ -1138,6 +1225,18 @@ pub fn start_global_airplay_receiver(
     sink: Arc<dyn AirPlaySink>,
     advertise_mdns: bool,
 ) -> Result<(u16, String), String> {
+    start_global_airplay_receiver_with_peer_hint(name, bind_port, sink, advertise_mdns, None)
+}
+
+/// Starts (or cleanly replaces) the singleton global AirPlay receiver, optionally unicasting
+/// initial mDNS announcements directly to `peer_hint_ip:5353` for fast iOS discovery.
+pub fn start_global_airplay_receiver_with_peer_hint(
+    name: Option<&str>,
+    bind_port: Option<u16>,
+    sink: Arc<dyn AirPlaySink>,
+    advertise_mdns: bool,
+    peer_hint_ip: Option<&str>,
+) -> Result<(u16, String), String> {
     stop_global_airplay_receiver();
     fairplay::ensure_loaded()?;
 
@@ -1147,21 +1246,25 @@ pub fn start_global_airplay_receiver(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_RECEIVER_NAME)
         .to_string();
+    let peer_v4 = peer_hint_ip
+        .map(str::trim)
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
 
     // Try requested port first (default 7100); if occupied by another receiver on PC, fall back to
     // 7101..=7110 or OS ephemeral port so mirroring never hard-fails on port conflict.
     let srv = if let Some(explicit) = bind_port {
-        AirPlayServer::start(&receiver_name, explicit, id, sink, advertise_mdns)?
+        AirPlayServer::start_with_peer_hint(&receiver_name, explicit, id, sink, advertise_mdns, peer_v4)?
     } else {
         let mut last_err = String::new();
         let mut started = None;
         for candidate in [DEFAULT_PORT, 7101, 7102, 7103, 0] {
-            match AirPlayServer::start(
+            match AirPlayServer::start_with_peer_hint(
                 &receiver_name,
                 candidate,
                 id.clone(),
                 sink.clone(),
                 advertise_mdns,
+                peer_v4,
             ) {
                 Ok(s) => {
                     started = Some(s);

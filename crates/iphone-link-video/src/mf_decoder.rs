@@ -944,7 +944,7 @@ impl HevcPipelineConfig {
 }
 
 // ============================================================================
-// TAHAP 262 — PILAR 2: Unified Real COM LiveMfVideoDecoder (HEVC & H.264)
+// TAHAP 262 - PILAR 2: Unified Real COM LiveMfVideoDecoder (HEVC & H.264)
 // ============================================================================
 
 #[link(name = "ole32")]
@@ -3485,12 +3485,16 @@ impl LiveMfVideoDecoder {
                 }
             }
             VideoCodecKind::H264 => {
-                if let Some(dims) = parse_h264_sps_dimensions(annex_b) {
-                    self.expected_trim = dims.2;
-                    if let Some(vd) = coded_tuple_to_visible(Some(dims)) {
-                        self.expected_coded_dims = Some(vd);
+                // On AirPlay H.264, `feed_avcc_sample` already parsed SPS/VUI from structured AVCC
+                // NALUs; skip redundant O(frame_bytes) Annex-B byte scanning on every 60fps frame.
+                if !is_airplay {
+                    if let Some(dims) = parse_h264_sps_dimensions(annex_b) {
+                        self.expected_trim = dims.2;
+                        if let Some(vd) = coded_tuple_to_visible(Some(dims)) {
+                            self.expected_coded_dims = Some(vd);
+                        }
+                        self.vui_color_info = parse_h264_sps_vui_color(annex_b);
                     }
-                    self.vui_color_info = parse_h264_sps_vui_color(annex_b);
                 }
                 self.color_info = resolve_deterministic_bt709_color(self.vui_color_info);
             }
@@ -4182,6 +4186,289 @@ impl LiveMfVideoDecoder {
             cpu_nv12_backup,
         );
         Ok(true)
+    }
+
+    /// Low-latency Annex-B H.264 decode directly into a caller-owned packed CPU NV12 buffer
+    /// (zero D3D11 upload/readback, intended for `allow_d3d11 = false` virtual camera feeds).
+    pub fn feed_annex_b_to_cpu_nv12(
+        &mut self,
+        annex_b: &[u8],
+        pts_us: u64,
+        is_keyframe: bool,
+        out_nv12: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32)>, DecoderError> {
+        if annex_b.is_empty() {
+            return Ok(None);
+        }
+        if self.codec == VideoCodecKind::H264 {
+            if let Some(dims) = parse_h264_sps_dimensions(annex_b) {
+                self.expected_trim = dims.2;
+                if let Some(vd) = coded_tuple_to_visible(Some(dims)) {
+                    self.expected_coded_dims = Some(vd);
+                }
+            }
+        }
+        let sample = self.create_input_sample(annex_b, pts_us, is_keyframe)?;
+        let mut latest_dims: Option<(u32, u32)> = None;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let hr = unsafe {
+                let mft = self.mft.as_ref().unwrap();
+                let vt = mft.vtable();
+                let proc_in: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32 =
+                    std::mem::transmute(*vt.add(24));
+                proc_in(mft.as_ptr(), 0, sample.as_ptr(), 0)
+            };
+            if hr >= 0 {
+                self.consecutive_input_errors = 0;
+                self.last_hresult = 0;
+                accepted = true;
+                break;
+            }
+            if hr == MF_E_NOTACCEPTING {
+                if let Some(d) = self.drain_outputs_to_cpu_nv12(out_nv12)? {
+                    latest_dims = Some(d);
+                }
+                continue;
+            }
+            if is_keyframe {
+                let (rw, rh) = parse_h264_sps_dimensions(annex_b)
+                    .map(|(w, h, _)| (w, h))
+                    .unwrap_or((1920, 1080));
+                self.activate_mft_with_options(rw, rh, false)?;
+                let hr2 = unsafe {
+                    let mft = self.mft.as_ref().unwrap();
+                    let vt = mft.vtable();
+                    let proc_in: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32 =
+                        std::mem::transmute(*vt.add(24));
+                    proc_in(mft.as_ptr(), 0, sample.as_ptr(), 0)
+                };
+                if hr2 >= 0 {
+                    accepted = true;
+                    break;
+                }
+            }
+            self.last_hresult = hr;
+            return Err(DecoderError::ComError {
+                op: "IMFTransform::ProcessInput(cpu_nv12)",
+                hr,
+            });
+        }
+        if accepted {
+            if let Some(d) = self.drain_outputs_to_cpu_nv12(out_nv12)? {
+                latest_dims = Some(d);
+            }
+        }
+        Ok(latest_dims)
+    }
+
+    fn drain_outputs_to_cpu_nv12(
+        &mut self,
+        out_nv12: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32)>, DecoderError> {
+        let mut latest_dims: Option<(u32, u32)> = None;
+        for _ in 0..32 {
+            let _owned_out = if self.provides_samples {
+                None
+            } else {
+                Some(self.create_output_sample()?)
+            };
+            let mut out_buf = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                p_sample: _owned_out
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |s| s.as_ptr()),
+                dw_status: 0,
+                p_events: std::ptr::null_mut(),
+            };
+            let mut status = 0u32;
+            let hr = unsafe {
+                let mft = self.mft.as_ref().unwrap();
+                let vt = mft.vtable();
+                let proc_out: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    *mut MftOutputDataBuffer,
+                    *mut u32,
+                ) -> i32 = std::mem::transmute(*vt.add(25));
+                proc_out(mft.as_ptr(), 0, 1, &mut out_buf, &mut status)
+            };
+            if !out_buf.p_events.is_null() {
+                let _ev_guard = unsafe { ComPtr::from_raw(out_buf.p_events) };
+            }
+            let mft_provided_sample = if self.provides_samples && !out_buf.p_sample.is_null() {
+                unsafe { ComPtr::from_raw(out_buf.p_sample) }
+            } else {
+                None
+            };
+            if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                return Ok(latest_dims);
+            }
+            if hr == MF_E_TRANSFORM_STREAM_CHANGE {
+                self.stream_changes = self.stream_changes.saturating_add(1);
+                self.pick_nv12_output_type()?;
+                continue;
+            }
+            if hr < 0 {
+                self.last_hresult = hr;
+                return Err(DecoderError::ComError {
+                    op: "IMFTransform::ProcessOutput(cpu_nv12)",
+                    hr,
+                });
+            }
+            let sample_ref = mft_provided_sample.as_ref().or(_owned_out.as_ref());
+            if let Some(sample) = sample_ref {
+                if let Some(d) = self.extract_sample_cpu_nv12(sample, out_nv12)? {
+                    self.total_decoded_frames = self.total_decoded_frames.saturating_add(1);
+                    latest_dims = Some(d);
+                }
+            }
+        }
+        Ok(latest_dims)
+    }
+
+    fn extract_sample_cpu_nv12(
+        &self,
+        sample: &ComPtr,
+        out_nv12: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32)>, DecoderError> {
+        let coded_w = self.coded_width;
+        let coded_h = self.coded_height;
+        if coded_w < 2 || coded_h < 2 {
+            return Ok(None);
+        }
+        let vis_w = (self.visible_rect.right - self.visible_rect.left)
+            .max(0) as u32;
+        let vis_h = (self.visible_rect.bottom - self.visible_rect.top)
+            .max(0) as u32;
+        let out_w = (if vis_w >= 2 && vis_w <= coded_w { vis_w } else { coded_w }) & !1;
+        let out_h = (if vis_h >= 2 && vis_h <= coded_h { vis_h } else { coded_h }) & !1;
+        let y_bytes = (out_w as usize) * (out_h as usize);
+        let uv_rows = (out_h as usize) / 2;
+        let total_needed = y_bytes + (out_w as usize) * uv_rows;
+        if out_nv12.len() != total_needed {
+            out_nv12.resize(total_needed, 128);
+        }
+
+        // IMFSample::GetBufferByIndex(0) -> vtable[40]
+        let buf = unsafe {
+            let svt = sample.vtable();
+            let get_buf: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*svt.add(40));
+            let mut p_buf: *mut c_void = std::ptr::null_mut();
+            let hr = get_buf(sample.as_ptr(), 0, &mut p_buf);
+            if hr < 0 || p_buf.is_null() {
+                return Ok(None);
+            }
+            match ComPtr::from_raw(p_buf) {
+                Some(b) => b,
+                None => return Ok(None),
+            }
+        };
+
+        let copy_w = out_w as usize;
+        if let Ok(buf2d) = buf.query_interface(&IID_IMF_2D_BUFFER) {
+            unsafe {
+                let vt2 = buf2d.vtable();
+                let lock2d: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut i32) -> i32 =
+                    std::mem::transmute(*vt2.add(3));
+                let unlock2d: unsafe extern "system" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vt2.add(4));
+                let mut src_ptr: *mut u8 = std::ptr::null_mut();
+                let mut pitch = 0i32;
+                let hr_l = lock2d(buf2d.as_ptr(), &mut src_ptr, &mut pitch);
+                if hr_l >= 0 && !src_ptr.is_null() {
+                    let layout = compute_nv12_cpu_plane_layout(
+                        coded_w,
+                        coded_h,
+                        coded_w,
+                        coded_h,
+                        Some(pitch),
+                        self.default_stride,
+                        None,
+                    );
+                    let row_w = copy_w.min(layout.src_stride);
+                    for y in 0..(out_h as usize) {
+                        let sp = if pitch >= 0 {
+                            src_ptr.add(y * layout.src_stride)
+                        } else {
+                            src_ptr.sub(y * layout.src_stride)
+                        };
+                        std::ptr::copy_nonoverlapping(
+                            sp,
+                            out_nv12.as_mut_ptr().add(y * copy_w),
+                            row_w,
+                        );
+                    }
+                    for y in 0..uv_rows {
+                        let sp = if pitch >= 0 {
+                            src_ptr.add(layout.uv_plane_offset_bytes + y * layout.src_stride)
+                        } else {
+                            src_ptr.sub(layout.uv_plane_offset_bytes + y * layout.src_stride)
+                        };
+                        std::ptr::copy_nonoverlapping(
+                            sp,
+                            out_nv12.as_mut_ptr().add(y_bytes + y * copy_w),
+                            row_w,
+                        );
+                    }
+                    let _ = unlock2d(buf2d.as_ptr());
+                    return Ok(Some((out_w, out_h)));
+                }
+            }
+        } else {
+            unsafe {
+                let bvt = buf.vtable();
+                let lock: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut *mut u8,
+                    *mut u32,
+                    *mut u32,
+                ) -> i32 = std::mem::transmute(*bvt.add(3));
+                let unlock: unsafe extern "system" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*bvt.add(4));
+                let mut src_ptr: *mut u8 = std::ptr::null_mut();
+                let mut cur_len = 0u32;
+                let hr_l = lock(buf.as_ptr(), &mut src_ptr, std::ptr::null_mut(), &mut cur_len);
+                if hr_l >= 0 && !src_ptr.is_null() {
+                    let total_len = cur_len as usize;
+                    let layout = compute_nv12_cpu_plane_layout(
+                        coded_w,
+                        coded_h,
+                        coded_w,
+                        coded_h,
+                        None,
+                        self.default_stride,
+                        Some(total_len),
+                    );
+                    let row_w = copy_w.min(layout.src_stride);
+                    for y in 0..(out_h as usize) {
+                        let off = y * layout.src_stride;
+                        if off + row_w <= total_len {
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr.add(off),
+                                out_nv12.as_mut_ptr().add(y * copy_w),
+                                row_w,
+                            );
+                        }
+                    }
+                    for y in 0..uv_rows {
+                        let off = layout.uv_plane_offset_bytes + y * layout.src_stride;
+                        if off + row_w <= total_len {
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr.add(off),
+                                out_nv12.as_mut_ptr().add(y_bytes + y * copy_w),
+                                row_w,
+                            );
+                        }
+                    }
+                    let _ = unlock(buf.as_ptr());
+                    return Ok(Some((out_w, out_h)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn current_stats(&self, frames_emitted: u32) -> LiveDecodeStats {

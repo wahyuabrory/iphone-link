@@ -1,5 +1,5 @@
-// Tahap 264 — Single-Process Native WinUI 3 Liquid Glass Shell (Slint + Direct3D 11 Child HWND)
-// 100% Pure Native Rust Win64 — Zero WebView2, Zero Python, Zero Unicode Emojis.
+// Tahap 264 - Single-Process Native WinUI 3 Liquid Glass Shell (Slint + Direct3D 11 Child HWND)
+// 100% Pure Native Rust Win64 - Zero WebView2, Zero Python, Zero Unicode Emojis.
 
 import { FluentIcon } from "icons.slint";
 
@@ -593,9 +593,9 @@ export component MainWindow inherits Window {
     in-out property <[DiagRow]> diagnostics: [];
     in-out property <bool> auto-check-update: true;
     in-out property <string> update-channel: "stable"; // "stable" | "beta"
-    in-out property <string> update-status-text: "iPhone Link v6.0.0";
+    in-out property <string> update-status-text: "iPhone Link v6.1.0";
     in-out property <bool> update-available: false;
-    in-out property <string> latest-version: "6.0.0";
+    in-out property <string> latest-version: "6.1.0";
     in-out property <string> update-release-url: "";
     in-out property <string> update-download-url: "";
     in-out property <string> diag-feedback-text: "";
@@ -658,6 +658,16 @@ export component MainWindow inherits Window {
     in-out property <length> corner-radius-px: 0px;
     in-out property <bool> webcam-mode-active: false;
     in-out property <string> webcam-status-text: "";
+    in-out property <string> webcam-resolution: "1080p30";
+    in-out property <bool> has-virtual-cable: false;
+    in-out property <string> vb-cable-status-text: "";
+    in-out property <int> safari-cam-mic-level: 0;
+    in-out property <string> webcam-source: "direct";
+    in-out property <bool> safari-cam-active: false;
+    in-out property <string> safari-cam-url: "";
+    in-out property <string> safari-cam-status-text: "";
+    in-out property <image> safari-cam-qr;
+    in-out property <bool> has-safari-cam-qr: false;
     in-out property <[string]> audio-output-devices: ["System Default"];
     in-out property <string> selected-audio-output-device: "System Default";
 
@@ -696,6 +706,12 @@ export component MainWindow inherits Window {
     callback set-auto-rotate(bool);
     callback set-stream-mode(string);
     callback toggle-webcam-mode();
+    callback set-webcam-source(string);
+    callback set-webcam-resolution(string);
+    callback open-vb-cable-download();
+    callback toggle-safari-cam();
+    callback copy-safari-cam-link();
+    callback copy-safari-cam-setup-link();
     callback set-crop-edge(string, int);
     callback reset-crop();
     callback save-crop();
@@ -878,7 +894,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // PRIORITY #2/#3: SEQUOIA 1:1 CLEAN CANVAS (HEVC Connecting & AirPlay Waiting — Stop via Top Bar Only)
+                        // PRIORITY #2/#3: SEQUOIA 1:1 CLEAN CANVAS (HEVC Connecting & AirPlay Waiting - Stop via Top Bar Only)
                         if !root.anti-blank-visible && (root.eff-sequoia-op > 0.005 || root.eff-sequoia-text-op > 0.005) : sequoia-reveal := Rectangle {
                             x: stage-slot.seq-x;
                             y: stage-slot.seq-y;
@@ -1017,7 +1033,7 @@ export component MainWindow inherits Window {
                         }
                         // End sequoia-reveal (unified HEVC & waiting_airplay; Stop via Top Bar)
 
-                        // Live OLE Drag & Drop Hover Overlay — Apple HIG dotted drop target (no pill, no solid box)
+                        // Live OLE Drag & Drop Hover Overlay - Apple HIG dotted drop target (no pill, no solid box)
                         if !root.anti-blank-visible && root.drop-overlay-visible : Rectangle {
                             x: 0px;
                             y: 0px;
@@ -1281,7 +1297,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // IDLE LAUNCHPAD STAGE (Flat Apple Design System — Zero Gradients, Zero Duplicate Cards)
+                        // IDLE LAUNCHPAD STAGE (Flat Apple Design System - Zero Gradients, Zero Duplicate Cards)
                         if !root.anti-blank-visible && root.eff-standby-op > 0.005 : standby-stage := Rectangle {
                             width: 100%;
                             height: 100%;
@@ -1606,7 +1622,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // BOTTOM QUICK NAV BAR (44px — < Swipe | • Home | □ Recent | Swipe >)
+                    // BOTTOM QUICK NAV BAR (44px - < Swipe | • Home | □ Recent | Swipe >)
                     quick-nav := Rectangle {
                         height: 0px;
                         visible: false;
@@ -1773,7 +1789,7 @@ export component MainWindow inherits Window {
                 }
 
                 // =====================================================================
-                // RIGHT SIDE DRAWER (360px — Zero-Tear Atomic Windowed + 60Hz Fullscreen Glide)
+                // RIGHT SIDE DRAWER (360px - Zero-Tear Atomic Windowed + 60Hz Fullscreen Glide)
                 // =====================================================================
                 // In-window side drawer is retired: Settings now opens as its own standalone Apple SettingsWindow
                 // so opening Settings NEVER resizes, flattens, or disrupts the mirrored iPhone window.
@@ -2289,7 +2305,7 @@ export component HoverBarWindow inherits Window {
 }
 
 // =========================================================================
-// STANDALONE APPLE SYSTEM SETTINGS WINDOW (360x620 — NEVER RESIZES PHONE)
+// STANDALONE APPLE SYSTEM SETTINGS WINDOW (360x620 - NEVER RESIZES PHONE)
 // =========================================================================
 export component SettingsWindow inherits Window {
     title: root.is-en ? "iPhone Link Settings" : "Pengaturan iPhone Link";
@@ -2349,7 +2365,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> auto-check-update: true;
     in-out property <string> update-channel: "stable";
     in-out property <bool> update-available: false;
-    in-out property <string> latest-version: "6.0.0";
+    in-out property <string> latest-version: "6.1.0";
     in-out property <string> diag-feedback-text: "";
     in-out property <bool> diag-feedback-ok: true;
 
@@ -2377,6 +2393,16 @@ export component SettingsWindow inherits Window {
     in-out property <string> fb-diag-copy-text: "";
     in-out property <bool> webcam-mode-active: false;
     in-out property <string> webcam-status-text: "";
+    in-out property <string> webcam-resolution: "1080p30";
+    in-out property <bool> has-virtual-cable: false;
+    in-out property <string> vb-cable-status-text: "";
+    in-out property <int> safari-cam-mic-level: 0;
+    in-out property <string> webcam-source: "direct";
+    in-out property <bool> safari-cam-active: false;
+    in-out property <string> safari-cam-url: "";
+    in-out property <string> safari-cam-status-text: "";
+    in-out property <image> safari-cam-qr;
+    in-out property <bool> has-safari-cam-qr: false;
     in-out property <[string]> audio-output-devices: ["System Default"];
     in-out property <string> selected-audio-output-device: "System Default";
     in-out property <bool> output-device-picker-open: false;
@@ -2388,6 +2414,12 @@ export component SettingsWindow inherits Window {
     callback set-device-profile(string);
     callback set-stream-mode(string);
     callback toggle-webcam-mode();
+    callback set-webcam-source(string);
+    callback set-webcam-resolution(string);
+    callback open-vb-cable-download();
+    callback toggle-safari-cam();
+    callback copy-safari-cam-link();
+    callback copy-safari-cam-setup-link();
     callback set-auto-rotate(bool);
     callback reset-window-size();
     callback set-crop-edge(string, int);
@@ -2841,41 +2873,281 @@ export component SettingsWindow inherits Window {
 
                                             AppleDivider { dark-mode: root.dark-mode; }
 
-                                            // Unified Webcam Mode (Unlocks iPhone Camera via AirPlay + Exposes Windows 11 Webcam)
+                                            // Unified 1-Switch iPhone Webcam (Direct Wireless HW H.264 OR Screen Mirror)
                                             Rectangle {
-                                                height: 54px;
-                                                HorizontalLayout {
+                                                height: (root.webcam-mode-active && root.webcam-source == "direct") ? 316px : 146px;
+                                                VerticalLayout {
                                                     padding-left: 12px;
                                                     padding-right: 12px;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
                                                     spacing: 8px;
-                                                    VerticalLayout {
-                                                        horizontal-stretch: 1;
-                                                        alignment: center;
-                                                        spacing: 1px;
-                                                        Text {
-                                                            text: root.is-en ? "Webcam Mode" : "Mode Webcam";
-                                                            color: root.dark-mode ? #F5F5F7 : #1D1D1F;
-                                                            font-size: 12px;
-                                                            font-weight: 500;
+
+                                                    // Master Switch
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        VerticalLayout {
+                                                            horizontal-stretch: 1;
+                                                            alignment: center;
+                                                            spacing: 1px;
+                                                            Text {
+                                                                text: root.is-en ? "iPhone Webcam" : "Webcam iPhone";
+                                                                color: root.dark-mode ? #F5F5F7 : #1D1D1F;
+                                                                font-size: 12.5px;
+                                                                font-weight: 600;
+                                                            }
+                                                            Text {
+                                                                text: root.webcam-source == "direct"
+                                                                    ? (root.safari-cam-status-text != ""
+                                                                        ? root.safari-cam-status-text
+                                                                        : (root.webcam-mode-active
+                                                                            ? (root.is-en ? "Scan QR with iPhone Camera (HW H.264 · Cool)" : "Scan QR pakai Kamera iPhone (HW H.264)")
+                                                                            : (root.is-en ? "Use iPhone as Windows \"iPhone Link\" webcam" : "Pakai iPhone jadi webcam \"iPhone Link\"")))
+                                                                    : (root.webcam-status-text != ""
+                                                                        ? root.webcam-status-text
+                                                                        : (root.webcam-mode-active
+                                                                            ? (root.is-en ? "Active: Mirror stream -> \"iPhone Link\" webcam" : "Aktif: Layar mirror -> webcam \"iPhone Link\"")
+                                                                            : (root.is-en ? "Stream mirrored screen as Windows webcam" : "Stream layar mirror jadi webcam Windows")));
+                                                                color: root.webcam-mode-active
+                                                                    ? (root.dark-mode ? #30D158 : #248A3D)
+                                                                    : (root.dark-mode ? #98989D : #6E6E73);
+                                                                font-size: 10px;
+                                                                overflow: elide;
+                                                            }
                                                         }
-                                                        Text {
-                                                            text: root.webcam-status-text != ""
-                                                                ? root.webcam-status-text
-                                                                : (root.webcam-mode-active
-                                                                    ? (root.is-en ? "Active: \"iPhone Link\" webcam (live stream)" : "Aktif: webcam \"iPhone Link\" (stream aktif)")
-                                                                    : (root.is-en ? "Stream mirror as Windows webcam (no reconnect)" : "Stream layar jadi webcam Windows (tanpa putus)"));
-                                                            color: root.webcam-mode-active
-                                                                ? (root.dark-mode ? #30D158 : #248A3D)
-                                                                : (root.dark-mode ? #98989D : #6E6E73);
-                                                            font-size: 10px;
-                                                            overflow: elide;
+                                                        AppleSwitch {
+                                                            y: (parent.height - self.height) / 2;
+                                                            checked: root.webcam-mode-active;
+                                                            dark-mode: root.dark-mode;
+                                                            toggled => { root.toggle-webcam-mode(); }
                                                         }
                                                     }
-                                                    AppleSwitch {
-                                                        y: (parent.height - self.height) / 2;
-                                                        checked: root.webcam-mode-active;
-                                                        dark-mode: root.dark-mode;
-                                                        toggled => { root.toggle-webcam-mode(); }
+
+                                                    // Mode Selector: Direct Camera (Recommended, No AirPlay, Coolest) vs Screen Mirror
+                                                    Rectangle {
+                                                        height: 26px;
+                                                        border-radius: 7px;
+                                                        background: root.dark-mode ? #78788044 : #78788024;
+                                                        HorizontalLayout {
+                                                            padding: 2px;
+                                                            spacing: 2px;
+                                                            AppleSegBtn {
+                                                                label: root.is-en ? "Direct Camera (Cool)" : "Kamera Langsung";
+                                                                compact: true;
+                                                                active: root.webcam-source == "direct";
+                                                                dark-mode: root.dark-mode;
+                                                                clicked => { root.set-webcam-source("direct"); }
+                                                            }
+                                                            AppleSegBtn {
+                                                                label: root.is-en ? "Screen Mirror" : "Layar Mirror";
+                                                                compact: true;
+                                                                active: root.webcam-source != "direct";
+                                                                dark-mode: root.dark-mode;
+                                                                clicked => { root.set-webcam-source("mirror"); }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Quality Picker (Live Seamless Switch)
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: root.is-en ? "Quality" : "Kualitas";
+                                                            color: root.dark-mode ? #AEAEB2 : #6E6E73;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                            width: 46px;
+                                                        }
+                                                        Rectangle {
+                                                            horizontal-stretch: 1;
+                                                            height: 26px;
+                                                            border-radius: 7px;
+                                                            background: root.dark-mode ? #78788044 : #78788024;
+                                                            HorizontalLayout {
+                                                                padding: 2px;
+                                                                spacing: 2px;
+                                                                AppleSegBtn {
+                                                                    label: "720p 30";
+                                                                    compact: true;
+                                                                    active: root.webcam-resolution == "720p30";
+                                                                    dark-mode: root.dark-mode;
+                                                                    clicked => { root.set-webcam-resolution("720p30"); }
+                                                                }
+                                                                AppleSegBtn {
+                                                                    label: "1080p 30";
+                                                                    compact: true;
+                                                                    active: root.webcam-resolution == "1080p30";
+                                                                    dark-mode: root.dark-mode;
+                                                                    clicked => { root.set-webcam-resolution("1080p30"); }
+                                                                }
+                                                                AppleSegBtn {
+                                                                    label: "1080p 60";
+                                                                    compact: true;
+                                                                    active: root.webcam-resolution == "1080p60";
+                                                                    dark-mode: root.dark-mode;
+                                                                    clicked => { root.set-webcam-resolution("1080p60"); }
+                                                                }
+                                                                AppleSegBtn {
+                                                                    label: "2K 60";
+                                                                    compact: true;
+                                                                    active: root.webcam-resolution == "2k60";
+                                                                    dark-mode: root.dark-mode;
+                                                                    clicked => { root.set-webcam-resolution("2k60"); }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // 1-Step QR Code Card (shown automatically when Direct Camera is ON)
+                                                    if root.webcam-mode-active && root.webcam-source == "direct" : Rectangle {
+                                                        height: 162px;
+                                                        border-radius: 10px;
+                                                        background: root.dark-mode ? #14161D : #F2F4F8;
+                                                        border-width: 1px;
+                                                        border-color: root.dark-mode ? #2C2F3A : #D8DCE6;
+                                                        VerticalLayout {
+                                                            padding: 10px;
+                                                            spacing: 8px;
+                                                            HorizontalLayout {
+                                                                spacing: 10px;
+                                                                // Crisp QR Code Box
+                                                                Rectangle {
+                                                                    width: 108px;
+                                                                    height: 108px;
+                                                                    border-radius: 8px;
+                                                                    background: #FFFFFF;
+                                                                    if root.has-safari-cam-qr : Image {
+                                                                        x: 4px;
+                                                                        y: 4px;
+                                                                        width: 100px;
+                                                                        height: 100px;
+                                                                        source: root.safari-cam-qr;
+                                                                        image-fit: contain;
+                                                                    }
+                                                                }
+                                                                // Simple 3-Step Guide + Rotate & Copy
+                                                                VerticalLayout {
+                                                                    horizontal-stretch: 1;
+                                                                    alignment: space-between;
+                                                                    spacing: 4px;
+                                                                    VerticalLayout {
+                                                                        spacing: 3px;
+                                                                        Text {
+                                                                            text: root.is-en ? "1. Scan QR with iPhone Camera" : "1. Scan QR pakai Kamera iPhone";
+                                                                            color: root.dark-mode ? #F5F5F7 : #1D1D1F;
+                                                                            font-size: 11px;
+                                                                            font-weight: 600;
+                                                                            wrap: word-wrap;
+                                                                        }
+                                                                        Text {
+                                                                            text: root.is-en ? "2. Tap \"Show Details\" > \"Visit this website\" > Allow" : "2. Ketuk \"Show Details\" > \"Visit this website\" > Izinkan";
+                                                                            color: root.dark-mode ? #AEAEB2 : #55555C;
+                                                                            font-size: 10px;
+                                                                            wrap: word-wrap;
+                                                                        }
+                                                                        Text {
+                                                                            text: root.is-en ? "3. Pick \"iPhone Link\" in Meet/Zoom (Auto 16:9 Fill)" : "3. Pilih \"iPhone Link\" di Meet/Zoom (Auto 16:9)";
+                                                                            color: root.dark-mode ? #8E8E93 : #6E6E73;
+                                                                            font-size: 10px;
+                                                                            wrap: word-wrap;
+                                                                        }
+                                                                    }
+                                                                    HorizontalLayout {
+                                                                        spacing: 5px;
+                                                                        Rectangle {
+                                                                            horizontal-stretch: 1;
+                                                                            height: 24px;
+                                                                            border-radius: 6px;
+                                                                            background: cam-copy-ta.has-hover ? #0A84FF : #007AFF;
+                                                                            Text {
+                                                                                text: root.is-en ? "Copy Link" : "Salin Link";
+                                                                                color: #FFFFFF;
+                                                                                font-size: 10px;
+                                                                                font-weight: 600;
+                                                                                horizontal-alignment: center;
+                                                                                vertical-alignment: center;
+                                                                            }
+                                                                            cam-copy-ta := TouchArea {
+                                                                                mouse-cursor: pointer;
+                                                                                clicked => { root.copy-safari-cam-link(); }
+                                                                            }
+                                                                        }
+                                                                        Rectangle {
+                                                                            horizontal-stretch: 1;
+                                                                            height: 24px;
+                                                                            border-radius: 6px;
+                                                                            background: cert-copy-ta.has-hover
+                                                                                ? (root.dark-mode ? #3A3A3C : #D8D8DF)
+                                                                                : (root.dark-mode ? #2C2C2E : #E5E5EA);
+                                                                            Text {
+                                                                                text: root.is-en ? "Skip Prompt" : "Hapus Peringatan";
+                                                                                color: root.dark-mode ? #F5F5F7 : #1D1D1F;
+                                                                                font-size: 10px;
+                                                                                font-weight: 500;
+                                                                                horizontal-alignment: center;
+                                                                                vertical-alignment: center;
+                                                                            }
+                                                                            cert-copy-ta := TouchArea {
+                                                                                mouse-cursor: pointer;
+                                                                                clicked => { root.copy-safari-cam-setup-link(); }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            // Wireless iPhone Mic 1-Click Setup + Live Audio Level Meter
+                                                            HorizontalLayout {
+                                                                spacing: 6px;
+                                                                Text {
+                                                                    horizontal-stretch: 1;
+                                                                    vertical-alignment: center;
+                                                                    font-size: 10px;
+                                                                    color: root.has-virtual-cable
+                                                                        ? (root.dark-mode ? #30D158 : #248A3D)
+                                                                        : (root.dark-mode ? #AEAEB2 : #55555C);
+                                                                    text: root.vb-cable-status-text != ""
+                                                                        ? root.vb-cable-status-text
+                                                                        : (root.has-virtual-cable
+                                                                            ? (root.is-en ? "iPhone Mic ready -> pick CABLE Output in Meet" : "Mic iPhone siap -> pilih CABLE Output di Meet")
+                                                                            : (root.is-en ? "Use iPhone as wireless Meet mic (auto installs free driver)" : "Pakai Mic iPhone di Meet (pasang driver gratis otomatis)"));
+                                                                    overflow: elide;
+                                                                }
+                                                                if root.has-virtual-cable : Rectangle {
+                                                                    width: 58px;
+                                                                    height: 8px;
+                                                                    y: (parent.height - self.height) / 2;
+                                                                    border-radius: 4px;
+                                                                    background: root.dark-mode ? #2C2F3A : #D5D9E2;
+                                                                    clip: true;
+                                                                    Rectangle {
+                                                                        x: 0px;
+                                                                        y: 0px;
+                                                                        width: parent.width * clamp(root.safari-cam-mic-level, 0, 100) / 100;
+                                                                        height: parent.height;
+                                                                        border-radius: 4px;
+                                                                        background: root.safari-cam-mic-level > 5 ? #30D158 : #636366;
+                                                                    }
+                                                                }
+                                                                if !root.has-virtual-cable : Rectangle {
+                                                                    width: 96px;
+                                                                    height: 22px;
+                                                                    border-radius: 6px;
+                                                                    background: vbc-ta.has-hover ? #0A84FF : #007AFF;
+                                                                    Text {
+                                                                        text: root.is-en ? "1-Click Mic Setup" : "Pasang Mic 1-Klik";
+                                                                        color: #FFFFFF;
+                                                                        font-size: 9.5px;
+                                                                        font-weight: 600;
+                                                                        horizontal-alignment: center;
+                                                                        vertical-alignment: center;
+                                                                    }
+                                                                    vbc-ta := TouchArea {
+                                                                        mouse-cursor: pointer;
+                                                                        clicked => { root.open-vb-cable-download(); }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3108,18 +3380,22 @@ export component SettingsWindow inherits Window {
                                             }
 
                                             if !root.audio-pc-active : Rectangle {
-                                                height: 28px;
+                                                height: 32px;
                                                 HorizontalLayout {
                                                     padding-left: 12px;
                                                     padding-right: 12px;
                                                     Text {
-                                                        text: root.is-en
-                                                            ? "Windows silenced. Switch Audio in iPhone Control Center for iPhone speaker."
-                                                            : "Windows dibisukan. Ubah Audio di Control Center iPhone untuk speaker iPhone.";
+                                                        text: root.webcam-mode-active && root.stream-mode == "airplay"
+                                                            ? (root.is-en
+                                                                ? "PC silenced (AirPlay kept for Webcam). iOS locks speaker in AirPlay; use iPhone BT or disable Webcam."
+                                                                : "PC dibisukan (AirPlay tetap aktif untuk Webcam). iOS mengunci speaker saat AirPlay; pakai BT iPhone atau matikan Webcam.")
+                                                            : (root.is-en
+                                                                ? "Audio routed directly to iPhone speaker."
+                                                                : "Audio diputar langsung di speaker iPhone.");
                                                         color: root.dark-mode ? #98989D : #6E6E73;
                                                         font-size: 10px;
                                                         vertical-alignment: center;
-                                                        overflow: elide;
+                                                        wrap: word-wrap;
                                                     }
                                                 }
                                             }

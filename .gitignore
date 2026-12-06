@@ -18,6 +18,7 @@
 *.pairrecord
 *.dpapi
 pair_records/
+safari_cam_pki/
 user_settings.json
 wifi_state.json
 typed_history.json

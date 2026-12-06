@@ -61,9 +61,62 @@ pub fn translate_dynamic_status(raw: &str, lang: Lang) -> String {
         "Audio WASAPI aktif" => "WASAPI Audio active".to_string(),
         "Rotasi Otomatis 270°" => "Auto-Rotate 270°".to_string(),
         "Rotasi Otomatis 0°" => "Auto-Rotate 0°".to_string(),
+        "Siapkan perangkat" => "Preparing device".to_string(),
+        "Koneksi aman" => "Secure connection".to_string(),
+        "Mulai stream" => "Starting stream".to_string(),
+        "Menyambungkan Wi-Fi" => "Connecting Wi-Fi".to_string(),
+        "Menyambung ulang" => "Reconnecting".to_string(),
+        "Koneksi gagal" => "Connection failed".to_string(),
+        "Koneksi stream terputus" => "Stream disconnected".to_string(),
+        "Menunggu Screen Mirroring iPhone" => "Waiting for iPhone Screen Mirroring".to_string(),
+        "Buka Control Center di iPhone → Screen Mirroring → pilih 'iPhone Link'" => {
+            "Open Control Center on iPhone → Screen Mirroring → select 'iPhone Link'".to_string()
+        }
+        "iPhone tersambung via AirPlay" => "iPhone connected via AirPlay".to_string(),
+        "Menunggu frame pertama H.264 (AirPlay)..." => {
+            "Waiting for first H.264 frame (AirPlay)...".to_string()
+        }
+        "Menunggu frame pertama H.265/HEVC 60fps." => {
+            "Waiting for first H.265/HEVC 60fps frame...".to_string()
+        }
+        "Menunggu frame video pertama..." => "Waiting for first video frame...".to_string(),
+        "Menerima frame H.264 (AirPlay) 60fps." => {
+            "Receiving H.264 (AirPlay) 60fps frames.".to_string()
+        }
+        "Menerima frame H.265/HEVC 60fps." => "Receiving H.265/HEVC 60fps frames.".to_string(),
+        "Memulai layanan layar DisplayService iPhone..." => {
+            "Starting iPhone DisplayService stream...".to_string()
+        }
+        "Mencoba ulang koneksi DisplayService Wi-Fi..." => {
+            "Retrying Wi-Fi DisplayService connection...".to_string()
+        }
+        "Membuka terowongan CoreDeviceProxy TLS ke iPhone..." => {
+            "Opening USB CoreDeviceProxy TLS tunnel to iPhone...".to_string()
+        }
         _ => {
             // Contextual fallbacks for composite strings
-            if trimmed.starts_with("Terhubung") {
+            if trimmed.starts_with("Membuka terowongan RemotePairing TLS-PSK Wi-Fi ke ") {
+                trimmed.replace(
+                    "Membuka terowongan RemotePairing TLS-PSK Wi-Fi ke ",
+                    "Opening Wi-Fi RemotePairing TLS-PSK tunnel to ",
+                )
+            } else if trimmed.starts_with("Terowongan Wi-Fi RemotePairing TLS-PSK aktif ") {
+                trimmed
+                    .replace(
+                        "Terowongan Wi-Fi RemotePairing TLS-PSK aktif ",
+                        "Wi-Fi RemotePairing TLS-PSK tunnel active ",
+                    )
+                    .replace("memulai DisplayService...", "starting DisplayService...")
+            } else if trimmed.starts_with("Menerima stream video H.265/HEVC ") {
+                trimmed.replace(
+                    "Menerima stream video H.265/HEVC ",
+                    "Receiving H.265/HEVC video stream ",
+                )
+            } else if trimmed.starts_with("Menyambung ulang ") {
+                trimmed.replace("Menyambung ulang ", "Reconnecting ")
+            } else if trimmed.starts_with("Percobaan ") {
+                trimmed.replace("Percobaan ", "Attempt ")
+            } else if trimmed.starts_with("Terhubung") {
                 trimmed.replace("Terhubung", "Connected")
             } else if trimmed.starts_with("Mencari") {
                 trimmed.replace("Mencari", "Searching")

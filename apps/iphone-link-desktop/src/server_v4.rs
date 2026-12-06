@@ -1,4 +1,4 @@
-//! In-Process Native Rust API Router and LAN Shortcut Bridge (v6.0.0).
+//! In-Process Native Rust API Router and LAN Shortcut Bridge (v6.1.0).
 
 use std::collections::HashMap;
 use std::env;
@@ -17,7 +17,7 @@ pub static SCREEN_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub static AUDIO_MANUALLY_STOPPED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
 static AUTO_AUDIO_SPAWN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 pub static LATEST_SHORTCUT_URL_CACHE: Mutex<(String, u64)> = Mutex::new((String::new(), 0));
-pub const APP_VERSION_V5: &str = "6.0.0";
+pub const APP_VERSION_V5: &str = "6.1.0";
 pub const APP_EDITION_V5: &str = "Native Rust";
 
 pub const EMBEDDED_IPHONE_LINK_ICO: &[u8] = include_bytes!("../../../assets/iphone_link.ico");
@@ -180,6 +180,8 @@ pub struct AppState {
     pub trackpad_speed: i32,
     pub audio_routing: String,
     pub audio_output_device: String,
+    pub webcam_resolution: String,
+    pub webcam_rotation: i32,
     pub audio_volume: i32,
     pub audio_muted: bool,
     pub audio_buffer_preset: String,
@@ -221,6 +223,8 @@ impl Default for AppState {
             trackpad_speed: 100,
             audio_routing: "pc".to_string(),
             audio_output_device: String::new(),
+            webcam_resolution: "1080p30".to_string(),
+            webcam_rotation: -1,
             audio_volume: 100,
             audio_muted: false,
             audio_buffer_preset: "normal".to_string(),
@@ -545,7 +549,10 @@ pub fn get_deterministic_folder_instance_id_for_dir(dir: &Path) -> String {
 pub fn get_deterministic_folder_instance_id() -> String {
     static FOLDER_ID_CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FOLDER_ID_CACHE
-        .get_or_init(|| get_deterministic_folder_instance_id_for_dir(&current_exe_dir_normalized()))
+        .get_or_init(|| {
+            let dir = iphone_link_apple::app_paths::resolve_app_data_dir();
+            get_deterministic_folder_instance_id_for_dir(&dir)
+        })
         .clone()
 }
 
@@ -571,12 +578,23 @@ pub fn is_fresh_extracted_folder_for(exe_dir: &Path, settings_file: &Path) -> bo
     true
 }
 
-/// Clean Slate PIN Guard (Tahap 55 parity): returns `true` when extracted into a new folder
-/// whose `folderInstanceId` does not match the persisted `user_settings.json`.
+/// Clean Slate PIN Guard (Tahap 55 parity): returns `true` when extracted into a new portable
+/// folder whose `folderInstanceId` does not match the persisted `user_settings.json`.
+/// Shared `%LOCALAPPDATA%\iPhoneLink\` profiles (Program Files & Cargo `target/` builds) stay
+/// recognized across upgrades and dev/release launches as long as `user_settings.json` exists.
 pub fn is_fresh_extracted_folder() -> bool {
     let exe_dir = current_exe_dir_normalized();
+    let data_dir = iphone_link_apple::app_paths::resolve_app_data_dir();
     let settings_file = user_settings_file_path();
-    is_fresh_extracted_folder_for(&exe_dir, &settings_file)
+    if !settings_file.is_file() {
+        return true;
+    }
+    if iphone_link_apple::app_paths::is_path_under_program_files(&exe_dir)
+        || iphone_link_apple::app_paths::is_cargo_target_dir(&exe_dir)
+    {
+        return false;
+    }
+    is_fresh_extracted_folder_for(&data_dir, &settings_file)
 }
 
 fn extract_crop_object_slice(raw: &str) -> Option<&str> {
@@ -641,6 +659,18 @@ pub fn save_audio_output_device_sync(state: &Arc<Mutex<AppState>>, device_name: 
     }
 }
 
+pub fn save_webcam_resolution_sync(state: &Arc<Mutex<AppState>>, preset: &str) -> String {
+    let normalized = crate::safari_cam::normalize_preset(preset).to_string();
+    iphone_link_apple::airplay::set_airplay_resolution_preset(&normalized);
+    if let Ok(mut st) = state.lock() {
+        if st.webcam_resolution != normalized {
+            st.webcam_resolution = normalized.clone();
+            save_user_settings_to_disk(&st);
+        }
+    }
+    normalized
+}
+
 fn format_user_settings_json(st: &AppState, folder_id: &str, has_file: bool, unlock_pin: &str) -> String {
     let bt_on = st.bluetooth_a2dp || st.audio_routing == "bluetooth";
     let rect_json = match st.mirror_window_rect {
@@ -648,7 +678,7 @@ fn format_user_settings_json(st: &AppState, folder_id: &str, has_file: bool, unl
         None => "null".to_string(),
     };
     format!(
-        r#"{{"isFreshFolder":false,"folderInstanceId":"{}","hasUserSettingsFile":{},"unlockPin":"{}","lastSelectedUdid":"{}","crop":{{"top":{},"bottom":{},"left":{},"right":{}}},"fitMode":"{}","theme":"{}","transport":"{}","audioOut":"{}","audioTarget":"{}","audioOutputDevice":"{}","audioSinkEnabled":{},"bluetoothA2dp":{},"audioVolume":{},"pcVolume":{},"audioMuted":{},"pcMuted":{},"audioBufferPreset":"{}","audioBuffer":"{}","lipSync":{},"trackpadSpeed":{},"gestureSpeed":{},"speedSensitivity":{},"crossPlatformShortcuts":{},"pastePcClipboard":{},"pcClipboardPaste":{},"ctrlVPastesPc":{},"autoRotate":{},"stealthDim":{},"restoreSteps":{},"deviceProfile":"{}","customWindowSize":null,"mirrorWindowRect":{},"autoCheckUpdate":{},"updateChannel":"{}","language":"{}","version":"6.0.0","edition":"Native Rust","zero_python_runtime":true,"zero_powershell_runtime":true}}"#,
+        r#"{{"isFreshFolder":false,"folderInstanceId":"{}","hasUserSettingsFile":{},"unlockPin":"{}","lastSelectedUdid":"{}","crop":{{"top":{},"bottom":{},"left":{},"right":{}}},"fitMode":"{}","theme":"{}","transport":"{}","audioOut":"{}","audioTarget":"{}","audioOutputDevice":"{}","webcamResolution":"{}","webcamRotation":{},"audioSinkEnabled":{},"bluetoothA2dp":{},"audioVolume":{},"pcVolume":{},"audioMuted":{},"pcMuted":{},"audioBufferPreset":"{}","audioBuffer":"{}","lipSync":{},"trackpadSpeed":{},"gestureSpeed":{},"speedSensitivity":{},"crossPlatformShortcuts":{},"pastePcClipboard":{},"pcClipboardPaste":{},"ctrlVPastesPc":{},"autoRotate":{},"stealthDim":{},"restoreSteps":{},"deviceProfile":"{}","customWindowSize":null,"mirrorWindowRect":{},"autoCheckUpdate":{},"updateChannel":"{}","language":"{}","version":"6.1.0","edition":"Native Rust","zero_python_runtime":true,"zero_powershell_runtime":true}}"#,
         escape_json_str(folder_id),
         has_file,
         escape_json_str(unlock_pin),
@@ -663,6 +693,8 @@ fn format_user_settings_json(st: &AppState, folder_id: &str, has_file: bool, unl
         escape_json_str(&st.audio_routing),
         escape_json_str(&st.audio_routing),
         escape_json_str(&st.audio_output_device),
+        escape_json_str(&st.webcam_resolution),
+        st.webcam_rotation,
         bt_on,
         bt_on,
         st.audio_volume,
@@ -876,6 +908,25 @@ pub fn apply_settings_json_body_to_state(raw: &str, st: &mut AppState) -> bool {
         iphone_link_apple::airplay::set_airplay_audio_output_device(&st.audio_output_device);
         touched = true;
     }
+    if let Some(wr) = parse_string_param(raw, "webcamResolution") {
+        let norm = crate::safari_cam::normalize_preset(&wr).to_string();
+        st.webcam_resolution = norm;
+        iphone_link_apple::airplay::set_airplay_resolution_preset(&st.webcam_resolution);
+        touched = true;
+    }
+    if let Some(rot) = parse_int_param(raw, "webcamRotation") {
+        st.webcam_rotation = if rot < 0 {
+            -1
+        } else {
+            match rot.rem_euclid(360) {
+                90 => 90,
+                180 => 180,
+                270 => 270,
+                _ => 0,
+            }
+        };
+        touched = true;
+    }
     if let Some(bt) = parse_bool_param(raw, "bluetoothA2dp") {
         st.bluetooth_a2dp = bt;
         if bt {
@@ -1003,6 +1054,7 @@ pub fn init_persistent_settings_from_disk_from(
     );
     iphone_link_apple::airplay::set_airplay_audio_route_to_pc(st.audio_routing != "device");
     iphone_link_apple::airplay::set_airplay_audio_output_device(&st.audio_output_device);
+    iphone_link_apple::airplay::set_airplay_resolution_preset(&st.webcam_resolution);
     let _ = iphone_link_apple::airplay::apply_live_audio_config(
         Some(st.audio_volume.clamp(0, 100) as u32),
         Some(&st.audio_buffer_preset),
@@ -1925,8 +1977,12 @@ pub fn is_lan_request_allowed(ip: IpAddr, method: &str, raw_path: &str) -> bool 
         .split('#')
         .next()
         .unwrap_or(raw_path);
+    if clean_path.contains("..") || clean_path.contains('\\') || clean_path.contains('\0') {
+        return false;
+    }
     clean_path == "/c"
         || clean_path.starts_with("/c/")
+        || (method.eq_ignore_ascii_case("GET") && (clean_path == "/cam-cert" || clean_path == "/cam-setup"))
         || clean_path == "/api/shortcut/push"
         || clean_path == "/api/clipboard/push"
 }
@@ -2029,22 +2085,22 @@ pub fn build_shortcut_setup_info_json(port: u16) -> String {
     let (ip_warning_id, ip_warning_en) = if !iphone_ip.is_empty() && iphone_ip != ip {
         (
             format!(
-                "[GUNAKAN IP PC: {}] — Jangan gunakan IP iPhone ({}) di Shortcut!",
+                "[GUNAKAN IP PC: {}] - Jangan gunakan IP iPhone ({}) di Shortcut!",
                 ip, iphone_ip
             ),
             format!(
-                "[USE PC IP: {}] — Do not use iPhone IP ({}) in Shortcut!",
+                "[USE PC IP: {}] - Do not use iPhone IP ({}) in Shortcut!",
                 ip, iphone_ip
             ),
         )
     } else {
         (
             format!(
-                "[GUNAKAN IP PC: {}] — Pastikan memakai IP PC di atas (bukan IP iPhone).",
+                "[GUNAKAN IP PC: {}] - Pastikan memakai IP PC di atas (bukan IP iPhone).",
                 ip
             ),
             format!(
-                "[USE PC IP: {}] — Make sure to use the PC IP above (not iPhone IP).",
+                "[USE PC IP: {}] - Make sure to use the PC IP above (not iPhone IP).",
                 ip
             ),
         )
@@ -2120,7 +2176,7 @@ pub fn normalize_and_validate_digital_shortcut_url(raw_url: &str) -> Option<Stri
     Some(trimmed.to_string())
 }
 
-/// Tahap 243 Pilar 2: Sanitizes non-ASCII Unicode characters (`…`, `•`, `—`, `🔍`, `İ`, emoji)
+/// Tahap 243 Pilar 2: Sanitizes non-ASCII Unicode characters (`…`, `•`, `-`, `🔍`, `İ`, emoji)
 /// into ASCII spaces BEFORE invoking frozen `link_grabber.rs` (whose `split_concatenated_url_tokens`
 /// advances byte-by-byte and slices `&lower[pos..]`, which panics on multi-byte UTF-8 boundaries).
 fn sanitize_for_link_grabber(raw: &str) -> String {
@@ -3428,7 +3484,7 @@ fn build_status_payload_json(
   "status_text": "{}",
   "language": "{}",
   "startWithWindows": {},
-  "version": "6.0.0",
+  "version": "6.1.0",
   "edition": "Native Rust",
   "zero_python_runtime": true,
   "zero_powershell_runtime": true
@@ -3543,6 +3599,35 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
         .split('#')
         .next()
         .unwrap_or("/");
+
+    if req.method == "GET" && req_clean_path == "/cam-cert" {
+        return match crate::safari_cam::export_root_ca_der() {
+            Ok(der) => HttpResponse {
+                status_code: 200,
+                status_text: "OK",
+                content_type: "application/x-x509-ca-cert",
+                body: der,
+            },
+            Err(err) => HttpResponse {
+                status_code: 500,
+                status_text: "Internal Server Error",
+                content_type: "application/json; charset=utf-8",
+                body: format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)).into_bytes(),
+            },
+        };
+    }
+
+    if req.method == "GET" && req_clean_path == "/cam-setup" {
+        let lan_ip = detect_primary_lan_ipv4();
+        let port = state.lock().map(|s| s.server_port).unwrap_or(8765);
+        let html = crate::safari_cam::render_cam_setup_html(&lan_ip, port);
+        return HttpResponse {
+            status_code: 200,
+            status_text: "OK",
+            content_type: "text/html; charset=utf-8",
+            body: html.into_bytes(),
+        };
+    }
 
     if (req.method == "GET" && (req_clean_path == "/c" || req_clean_path.starts_with("/c/")))
         || (req.method == "POST" && (req_clean_path == "/api/shortcut/push" || req_clean_path == "/api/clipboard/push"))
@@ -3901,7 +3986,7 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
         return HttpResponse::ok_json(r#"{"ok":true,"native":true,"action":"clear_chunks","cleared":true}"#);
     }
 
-    // 5A. API: Spotlight HID Endpoints for Grab Link (Alt+B) — 100% Golden v4.0.0 Parity (Tahap 242 + 243 catch_unwind)
+    // 5A. API: Spotlight HID Endpoints for Grab Link (Alt+B) - 100% Golden v4.0.0 Parity (Tahap 242 + 243 catch_unwind)
     if path == "/api/device/spotlight-paste" || path == "/api/device/spotlight-paste-tail" {
         let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             iphone_link_apple::hid::dispatch_spotlight_paste,
@@ -4336,16 +4421,15 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
                     .or_else(|| parse_string_param(&req.body, "mode"));
                 let explicit_en = parse_bool_param(&req.body, "enabled")
                     .or_else(|| parse_bool_param(&req.body, "enable"));
-                let is_mute_or_route_action = explicit_muted.is_some()
+                let is_mute_action = explicit_muted.is_some()
                     || explicit_en.is_some()
-                    || explicit_mode.is_some()
                     || path == "/api/audio/toggle"
                     || path == "/api/audio/mute"
                     || path == "/api/audio/stop"
                     || path == "/api/audio/disconnect"
                     || path == "/api/audio/start"
                     || path == "/api/audio/connect";
-                let next_muted_opt = if is_mute_or_route_action {
+                let next_muted_opt = if is_mute_action {
                     Some(if let Some(m) = explicit_muted {
                         m
                     } else if path == "/api/audio/stop" || path == "/api/audio/disconnect" {
@@ -4354,8 +4438,6 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
                         false
                     } else if let Some(en) = explicit_en {
                         !en
-                    } else if let Some(ref mode_str) = explicit_mode {
-                        mode_str.eq_ignore_ascii_case("device")
                     } else {
                         !iphone_link_apple::airplay::is_airplay_audio_muted()
                     })
@@ -5115,7 +5197,7 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
                         .unwrap_or_default()
                 }
             });
-            // Tahap 285 Pilar 1: Cold-cache Wi-Fi fallback — never let iOS 17–26 over Wi-Fi miss
+            // Tahap 285 Pilar 1: Cold-cache Wi-Fi fallback - never let iOS 17–26 over Wi-Fi miss
             // `HybridAirPlayCoreDeviceHid` just because active USB discovery cache is empty.
             if resolved_ios_ver.trim().is_empty() {
                 if let Some(ref u) = effective_target_udid {
@@ -5269,7 +5351,7 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
                         let err_json = iphone_link_apple::mirror::global_set_screen_error(
                             target_udid.as_deref(),
                             &req_transport,
-                            &format!("Gagal memulai penerima AirPlay H.264: {e}"),
+                            &format!("Failed to start AirPlay H.264 receiver: {e}"),
                         );
                         return HttpResponse::ok_json(&err_json);
                     }
@@ -5335,7 +5417,7 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
             };
 
             if is_wifi && explicit_honest_gate != Some(false) {
-                // Stage 1 (Tahap 240/247 — Target Lock & REAL Wireless Wi-Fi RemotePairing + TLS 1.2 PSK 0x00A8):
+                // Stage 1 (Tahap 240/247 - Target Lock & REAL Wireless Wi-Fi RemotePairing + TLS 1.2 PSK 0x00A8):
                 // Strictly honor explicit `req_udid` or `state.selected_udid` (NEVER silently hijack with stale cache!).
                 let (selected_state_udid, user_explicit_flag, last_sel_udid) = state
                     .lock()
@@ -5404,10 +5486,10 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, _web_dir:
                     };
                     match ip_opt.or(wmeta.last_ip.as_deref()).filter(|s| !s.is_empty()) {
                         Some(ip_s) => format!(
-                            "{dev_label} di {ip_s} sedang offline/terkunci. Pilih perangkat lain di Launchpad atau nyalakan layarnya."
+                            "{dev_label} at {ip_s} is offline or locked. Select another device or wake the iPhone screen."
                         ),
                         None => format!(
-                            "{dev_label} sedang offline/terkunci di jaringan Wi-Fi. Pilih perangkat lain di Launchpad atau nyalakan layarnya."
+                            "{dev_label} is offline or locked on Wi-Fi. Select another device or wake the iPhone screen."
                         ),
                     }
                 };
@@ -5945,10 +6027,26 @@ fn handle_client_stream(mut stream: TcpStream, state: Arc<Mutex<AppState>>, web_
                     let hdr_end = pos + 4;
                     header_end_pos = Some(hdr_end);
                     let hdr_str = String::from_utf8_lossy(&raw_buf[..hdr_end]);
+                    let mut seen_cl: Option<usize> = None;
                     for line in hdr_str.lines() {
                         if let Some((k, v)) = line.split_once(':') {
                             if k.trim().eq_ignore_ascii_case("content-length") {
-                                expected_content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                let Ok(parsed_cl) = v.trim().parse::<usize>() else {
+                                    let resp = HttpResponse::forbidden_json("Invalid Content-Length header");
+                                    let _ = stream.write_all(&resp.to_bytes_with_conn("close"));
+                                    let _ = stream.flush();
+                                    return;
+                                };
+                                if let Some(prev) = seen_cl {
+                                    if prev != parsed_cl {
+                                        let resp = HttpResponse::forbidden_json("Conflicting Content-Length headers");
+                                        let _ = stream.write_all(&resp.to_bytes_with_conn("close"));
+                                        let _ = stream.flush();
+                                        return;
+                                    }
+                                }
+                                seen_cl = Some(parsed_cl);
+                                expected_content_len = parsed_cl;
                             }
                         }
                     }

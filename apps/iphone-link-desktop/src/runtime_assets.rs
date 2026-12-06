@@ -248,6 +248,42 @@ fn create_start_menu_and_desktop_shortcuts(exe_path: &Path) {
     notify_shell_icon_cache_refresh();
 }
 
+/// Ensures Windows Defender Firewall allows inbound LAN-only AirPlay/mDNS traffic for `exe_path`
+/// across all network profiles (`Private`, `Public`, `Domain`) while blocking routed/WAN peers
+/// (`remoteip=localsubnet`) during elevated install/update.
+#[cfg(windows)]
+fn ensure_windows_firewall_rule(exe_path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !is_process_elevated() {
+        return;
+    }
+    let prog = exe_path.to_string_lossy().to_string();
+    let _ = Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", "rule", "name=iPhone Link"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=iPhone Link",
+            "dir=in",
+            "action=allow",
+            &format!("program={prog}"),
+            "remoteip=localsubnet",
+            "enable=yes",
+            "profile=any",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn ensure_windows_firewall_rule(_exe_path: &Path) {}
+
 /// Self-installs or upgrades `C:\Program Files\iPhone Link\iPhone Link.exe` + virtual camera DLL
 /// in one step while keeping `%LOCALAPPDATA%\iPhoneLink\` (Wi-Fi pairing & settings) untouched.
 pub fn run_self_install() -> i32 {
@@ -275,6 +311,7 @@ pub fn run_self_install() -> i32 {
         }
     }
     sync_install_dir_dlls_and_register(&install_dir);
+    ensure_windows_firewall_rule(&dst_exe);
     create_start_menu_and_desktop_shortcuts(&dst_exe);
 
     let _ = Command::new(&dst_exe).spawn();
@@ -310,6 +347,7 @@ pub fn run_apply_update(target_exe: &Path) -> i32 {
     if let Some(dir) = target_exe.parent() {
         sync_install_dir_dlls_and_register(dir);
     }
+    ensure_windows_firewall_rule(target_exe);
     notify_shell_icon_cache_refresh();
     let _ = Command::new(target_exe).spawn();
     0

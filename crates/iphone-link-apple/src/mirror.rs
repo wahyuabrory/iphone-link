@@ -1348,7 +1348,7 @@ fn live_worker_stop_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
 }
 
 // ============================================================================
-// TAHAP 262 — PILAR 4: Direct In-Process Native Video Sink (Zero HTTP Overhead)
+// TAHAP 262 - PILAR 4: Direct In-Process Native Video Sink (Zero HTTP Overhead)
 // ============================================================================
 
 /// Default bounded capacity of `BoundedNativeVideoQueue` for HEVC (`cap = 6`).
@@ -1616,6 +1616,7 @@ pub trait NativeVideoSink: Send + Sync + 'static {
 #[derive(Debug)]
 struct NativeQueueInner {
     queue: VecDeque<NativeVideoEvent>,
+    video_count: usize,
     capacity: usize,
     h264_capacity: usize,
     awaiting_idr: bool,
@@ -1653,6 +1654,7 @@ impl BoundedNativeVideoQueue {
             inner: Arc::new((
                 Mutex::new(NativeQueueInner {
                     queue: VecDeque::with_capacity(cap + 4),
+                    video_count: 0,
                     capacity: cap,
                     h264_capacity: h264_cap,
                     awaiting_idr: false,
@@ -1676,6 +1678,7 @@ impl BoundedNativeVideoQueue {
         match &event {
             NativeVideoEvent::Stopped => {
                 g.queue.clear();
+                g.video_count = 0;
                 g.awaiting_idr = false;
                 g.queue.push_back(event);
             }
@@ -1698,12 +1701,12 @@ impl BoundedNativeVideoQueue {
                     _ => event.is_keyframe(),
                 };
                 let active_cap = if is_h264 { g.h264_capacity } else { g.capacity };
-                let video_count = g.queue.iter().filter(|e| e.is_video_frame()).count();
+                let video_count = g.video_count;
                 if is_clean_keyframe {
                     if video_count >= active_cap || g.awaiting_idr {
-                        let before = g.queue.len();
+                        let evicted = g.video_count as u64;
                         g.queue.retain(|e| !e.is_video_frame());
-                        let evicted = before.saturating_sub(g.queue.len()) as u64;
+                        g.video_count = 0;
                         if evicted > 0 {
                             g.dropped_deltas = g.dropped_deltas.saturating_add(evicted);
                         }
@@ -1711,6 +1714,7 @@ impl BoundedNativeVideoQueue {
                     }
                     g.awaiting_idr = false;
                     g.queue.push_back(event);
+                    g.video_count = g.video_count.saturating_add(1);
                 } else {
                     // GOP-Boundary Safe Catch-Up when deep AirPlay queue overflows:
                     // NEVER evict a single P-frame mid-GOP (which breaks H.264 references)!
@@ -1743,15 +1747,17 @@ impl BoundedNativeVideoQueue {
                                     true
                                 }
                             });
+                            g.video_count = g.video_count.saturating_sub(dropped_now as usize);
                             g.dropped_deltas = g.dropped_deltas.saturating_add(dropped_now);
                             g.idr_catchups = g.idr_catchups.saturating_add(1);
                             g.queue.push_back(event);
-                            self.inner.1.notify_all();
+                            g.video_count = g.video_count.saturating_add(1);
+                            self.inner.1.notify_one();
                             return;
                         } else {
-                            let before = g.queue.len();
+                            let evicted = g.video_count as u64;
                             g.queue.retain(|e| !e.is_video_frame());
-                            let evicted = before.saturating_sub(g.queue.len()) as u64;
+                            g.video_count = 0;
                             g.dropped_deltas = g.dropped_deltas.saturating_add(evicted + 1);
                             g.awaiting_idr = true;
                             return;
@@ -1774,15 +1780,20 @@ impl BoundedNativeVideoQueue {
                         return;
                     }
                     g.queue.push_back(event);
+                    g.video_count = g.video_count.saturating_add(1);
                 }
             }
         }
-        self.inner.1.notify_all();
+        self.inner.1.notify_one();
     }
 
     pub fn try_pop(&self) -> Option<NativeVideoEvent> {
         let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.queue.pop_front()
+        let ev = g.queue.pop_front()?;
+        if ev.is_video_frame() {
+            g.video_count = g.video_count.saturating_sub(1);
+        }
+        Some(ev)
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<NativeVideoEvent> {
@@ -1790,6 +1801,9 @@ impl BoundedNativeVideoQueue {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(ev) = g.queue.pop_front() {
+                if ev.is_video_frame() {
+                    g.video_count = g.video_count.saturating_sub(1);
+                }
                 return Some(ev);
             }
             if g.closed {
@@ -2201,7 +2215,7 @@ pub fn global_on_physical_h264_avcc_frame(
             g.stage_progress = 100;
             g.stage_step = 4;
             g.stage_title = "Streaming AirPlay H.264".to_string();
-            g.stage_detail = "Menerima frame H.264 (AirPlay) 60fps.".to_string();
+            g.stage_detail = "Receiving H.264 (AirPlay) 60fps frames.".to_string();
             g.note = Some("Streaming AirPlay H.264 (60fps)".to_string());
             g.error = None;
             g.audio.screen_phase = "running".to_string();
@@ -2295,7 +2309,7 @@ pub fn set_hybrid_hid_available(session_gen: u64, available: bool) {
     g.hid_control_available = available;
     if !available && g.mirror_route == "hybrid_airplay_h264" {
         g.note = Some(
-            "Mode tampilan AirPlay H.264 aktif (kontrol sentuh tidak tersedia — aktifkan Developer Mode / hubungkan USB untuk kontrol)."
+            "AirPlay H.264 view mode active (touch control unavailable; enable Developer Mode or connect USB for control)."
                 .to_string(),
         );
     }
@@ -2326,13 +2340,40 @@ pub fn is_airplay_active() -> bool {
 }
 
 pub fn global_on_physical_video_frame(annex_b_au: Vec<u8>, is_keyframe: bool) {
+    global_on_physical_video_frame_inner(None, annex_b_au, is_keyframe);
+}
+
+pub fn global_on_physical_video_frame_for_gen(
+    session_gen: u64,
+    annex_b_au: Vec<u8>,
+    is_keyframe: bool,
+) {
+    if LIVE_SESSION_GEN.load(Ordering::SeqCst) != session_gen {
+        return;
+    }
+    global_on_physical_video_frame_inner(Some(session_gen), annex_b_au, is_keyframe);
+}
+
+fn global_on_physical_video_frame_inner(
+    expected_gen: Option<u64>,
+    annex_b_au: Vec<u8>,
+    is_keyframe: bool,
+) {
     if annex_b_au.is_empty() {
         return;
     }
     let now_ms = now_epoch_ms();
-    record_hevc_video_frame_telemetry(annex_b_au.len(), now_ms);
     let trim = {
         let mut g = mirror_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sgen) = expected_gen {
+            if LIVE_SESSION_GEN.load(Ordering::SeqCst) != sgen {
+                return;
+            }
+        }
+        // Invariant: Never allow a stopping CoreDevice HEVC worker to clobber an active AirPlay H.264 session.
+        if g.airplay_active {
+            return;
+        }
         g.frames_received = g.frames_received.saturating_add(1);
         if g.phase == "starting" || g.phase == "waiting_airplay" {
             g.phase = "running".to_string();
@@ -2342,7 +2383,7 @@ pub fn global_on_physical_video_frame(annex_b_au: Vec<u8>, is_keyframe: bool) {
             g.stage_progress = 100;
             g.stage_step = 4;
             g.stage_title = "Streaming live".to_string();
-            g.stage_detail = "Menerima frame H.265/HEVC 60fps.".to_string();
+            g.stage_detail = "Receiving H.265/HEVC 60fps frames.".to_string();
             g.note = None;
             g.error = None;
             g.audio.screen_phase = "running".to_string();
@@ -2355,6 +2396,7 @@ pub fn global_on_physical_video_frame(annex_b_au: Vec<u8>, is_keyframe: bool) {
             g.codec.trim.right,
         ]
     };
+    record_hevc_video_frame_telemetry(annex_b_au.len(), now_ms);
     emit_native_video_event(move || NativeVideoEvent::HevcFrame {
         annex_b: annex_b_au,
         is_keyframe,
@@ -2420,10 +2462,10 @@ pub fn set_reconnecting_state(session_gen: u64, reconnecting: bool, attempt: u32
     }
     g.reconnecting = reconnecting;
     if reconnecting {
-        // Tahap 244 Pilar 2: Keep UI reconnect note strictly compact (1-line pill) — never dump raw IO errors.
-        g.note = Some(format!("Menyambung ulang ({attempt}/3)…"));
-        g.stage_title = "Menyambung ulang".to_string();
-        g.stage_detail = format!("Percobaan {attempt}/3...");
+        // Tahap 244 Pilar 2: Keep UI reconnect note strictly compact (1-line pill) - never dump raw IO errors.
+        g.note = Some(format!("Reconnecting ({attempt}/3)…"));
+        g.stage_title = "Reconnecting".to_string();
+        g.stage_detail = format!("Attempt {attempt}/3...");
     } else {
         g.note = None;
     }
@@ -2448,7 +2490,7 @@ pub fn global_on_physical_stream_error(session_gen: u64, err_msg: &str) {
         g.stage.clear();
         g.stage_progress = 0;
         g.stage_step = 0;
-        g.stage_title = "Koneksi stream terputus".to_string();
+        g.stage_title = "Stream disconnected".to_string();
         g.stage_detail = clean_err;
         g.tunnel_active = false;
         g.audio.screen_phase = "error".to_string();
@@ -2555,9 +2597,9 @@ pub fn reset_airplay_to_waiting(session_gen: u64) {
             g.stage = "waiting_airplay".to_string();
             g.stage_progress = 20;
             g.stage_step = 2;
-            g.stage_title = "Menunggu Screen Mirroring iPhone".to_string();
+            g.stage_title = "Waiting for iPhone Screen Mirroring".to_string();
             g.stage_detail =
-                "Buka Control Center di iPhone → Screen Mirroring → pilih 'iPhone Link'"
+                "Open Control Center on iPhone → Screen Mirroring → select 'iPhone Link'"
                     .to_string();
             g.note = Some(g.stage_detail.clone());
             g.audio.screen_phase = "starting".to_string();
@@ -2619,11 +2661,11 @@ fn spawn_deferred_airplay_hid_companion(
     let _ = std::thread::Builder::new()
         .name("airplay-hid-defer".into())
         .spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..4 {
                 if stop.load(Ordering::Relaxed) || LIVE_SESSION_GEN.load(Ordering::SeqCst) != session_gen {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(20));
             }
             if stop.load(Ordering::Relaxed) || LIVE_SESSION_GEN.load(Ordering::SeqCst) != session_gen {
                 return;
@@ -2669,8 +2711,8 @@ impl crate::airplay::AirPlaySink for MirrorAirPlaySink {
                         self.session_gen,
                         "waiting_frame",
                         75,
-                        "iPhone tersambung via AirPlay",
-                        "Menunggu frame pertama H.264 (AirPlay)...",
+                        "iPhone connected via AirPlay",
+                        "Waiting for first H.264 frame (AirPlay)...",
                     );
                 }
             }
@@ -2715,6 +2757,7 @@ struct HandoffAirPlaySink {
     handed_off: AtomicBool,
     hid_spawned: AtomicBool,
     hid_stop: Mutex<Option<Arc<AtomicBool>>>,
+    effective_meta: Mutex<(String, String, String)>,
     udid: String,
     transport_label: String,
     wifi_ip: String,
@@ -2726,40 +2769,60 @@ impl HandoffAirPlaySink {
     fn ensure_handoff(&self) -> u64 {
         if !self.handed_off.swap(true, Ordering::SeqCst) {
             crate::diag_log::record("airplay", "seamless_handoff_triggered coredevice->airplay");
-            // Signal CoreDevice DisplayService to stop immediately without blocking RTSP SETUP!
-            stop_physical_worker_keep_airplay();
-            // Prewarm the hardware H.264 MFT in parallel while iOS finishes SETUP Stage 2 / RECORD.
-            if is_native_video_sink_registered() {
-                emit_native_video_event(|| NativeVideoEvent::H264Avcc {
-                    avcc: Vec::new(),
-                    width: 0,
-                    height: 0,
-                });
+            // 1. Prefer zero-teardown downgrade of the already-open CoreDevice tunnel into
+            //    HID-only mode (sends `stopmediastream` to unlock Camera while keeping HID,
+            //    keyboard, pasteboard, and file transfer 100% live with 0 ms dropout!).
+            let reused_tunnel = crate::physical_stream::begin_live_tunnel_handoff_to_airplay_hid();
+            let reused_hid_ready = reused_tunnel.as_ref().map(|(_, _, h)| *h).unwrap_or(false);
+            if reused_tunnel.is_none() {
+                stop_physical_worker_keep_airplay();
             }
             clear_latest_airplay_avcc_snapshot();
             crate::airplay::reset_airplay_audio_stats();
             reset_airplay_video_queue_dropped();
             reset_hevc_bitrate_telemetry();
 
+            // 2. Advance generation FIRST so any in-flight CoreDevice HEVC frame is rejected before
+            //    H264Avcc prewarm is enqueued (preserves strict H.264/HEVC ordering invariant).
             let new_gen = LIVE_SESSION_GEN
                 .fetch_add(1, Ordering::SeqCst)
                 .saturating_add(1);
             PHYSICAL_SESSION_ACTIVE_GEN.store(new_gen, Ordering::SeqCst);
             PHYSICAL_SESSION_ACTIVE.store(true, Ordering::SeqCst);
-            self.target_gen.store(new_gen, Ordering::SeqCst);
 
             let port = self.airplay_port.load(Ordering::Relaxed) as u16;
-            let tr = if self.transport_label.trim().is_empty() {
-                "wifi"
-            } else {
-                self.transport_label.trim()
-            };
-            {
+            let (eff_udid, eff_tr, eff_ip) = {
                 let mut g = mirror_runtime().lock().unwrap_or_else(|e| e.into_inner());
+                let live_udid = if !self.udid.is_empty() {
+                    self.udid.clone()
+                } else {
+                    g.udid.clone().unwrap_or_default()
+                };
+                let live_tr = if g.transport.eq_ignore_ascii_case("usb")
+                    || g.transport.eq_ignore_ascii_case("cable")
+                {
+                    "usb".to_string()
+                } else if self.transport_label.eq_ignore_ascii_case("usb")
+                    || self.transport_label.eq_ignore_ascii_case("cable")
+                {
+                    "usb".to_string()
+                } else {
+                    "wifi".to_string()
+                };
+                let live_ip = if !self.wifi_ip.is_empty() {
+                    self.wifi_ip.clone()
+                } else if !live_udid.is_empty() {
+                    crate::wifi::read_device_metadata_from_wifi_state(&live_udid)
+                        .last_ip
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
                 g.stop_cooldown_until_ms = 0;
-                g.transport = tr.to_string();
-                if !self.udid.is_empty() {
-                    g.udid = Some(self.udid.clone());
+                g.transport = live_tr.clone();
+                if !live_udid.is_empty() {
+                    g.udid = Some(live_udid.clone());
                 }
                 g.phase = "running".to_string();
                 g.error = None;
@@ -2770,7 +2833,7 @@ impl HandoffAirPlaySink {
                 g.airplay_active = true;
                 g.airplay_name = self.airplay_name.clone();
                 g.airplay_port = port;
-                g.hid_control_available = false;
+                g.hid_control_available = reused_hid_ready;
                 g.airplay_avcc_count = 0;
                 g.airplay_video_frames = 0;
                 g.airplay_idr_count = 0;
@@ -2783,7 +2846,7 @@ impl HandoffAirPlaySink {
                 g.stage_step = 3;
                 g.stage_title = "Switching to AirPlay...".to_string();
                 g.stage_detail = "Receiving AirPlay H.264 stream...".to_string();
-                g.audio.screen_transport = tr.to_string();
+                g.audio.screen_transport = live_tr.clone();
                 g.audio.screen_phase = "running".to_string();
                 g.codec = CodecHeader {
                     ok: true,
@@ -2802,9 +2865,31 @@ impl HandoffAirPlaySink {
                     },
                     is_airplay: true,
                 };
+                (live_udid, live_tr, live_ip)
+            };
+            if let Ok(mut meta) = self.effective_meta.lock() {
+                *meta = (eff_udid, eff_tr, eff_ip);
             }
 
-            let stop = Arc::new(AtomicBool::new(false));
+            // 3. Prewarm hardware H.264 MFT AFTER airplay_active + new_gen are committed.
+            if is_native_video_sink_registered() {
+                emit_native_video_event(|| NativeVideoEvent::H264Avcc {
+                    avcc: Vec::new(),
+                    width: 0,
+                    height: 0,
+                });
+            }
+
+            let stop = if let Some((owner_token, reused_stop, _)) = reused_tunnel {
+                crate::physical_stream::commit_live_tunnel_handoff_to_airplay_hid(
+                    owner_token,
+                    new_gen,
+                );
+                self.hid_spawned.store(true, Ordering::SeqCst);
+                reused_stop
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
             {
                 let mut slot = live_worker_stop_slot()
                     .lock()
@@ -2814,6 +2899,7 @@ impl HandoffAirPlaySink {
             if let Ok(mut hs) = self.hid_stop.lock() {
                 *hs = Some(stop);
             }
+            self.target_gen.store(new_gen, Ordering::SeqCst);
             return new_gen;
         }
         // Wait briefly if another thread is finishing the one-time handoff setup
@@ -2836,7 +2922,7 @@ impl crate::airplay::AirPlaySink for HandoffAirPlaySink {
                 if gen != 0 && LIVE_SESSION_GEN.load(Ordering::SeqCst) == gen {
                     let already_streaming = mirror_runtime()
                         .lock()
-                        .map(|g| g.airplay_video_frames > 0)
+                        .map(|g| g.airplay_video_frames > 0 && g.phase == "running")
                         .unwrap_or(false);
                     if !already_streaming {
                         update_stage_code(
@@ -2852,20 +2938,37 @@ impl crate::airplay::AirPlaySink for HandoffAirPlaySink {
             crate::airplay::AirPlayState::Waiting => {
                 let gen = self.target_gen.load(Ordering::SeqCst);
                 if gen != 0 && LIVE_SESSION_GEN.load(Ordering::SeqCst) == gen {
+                    if !crate::physical_stream::is_physical_hid_active() {
+                        self.hid_spawned.store(false, Ordering::SeqCst);
+                    }
                     reset_airplay_to_waiting(gen);
                 }
             }
             crate::airplay::AirPlayState::Streaming => {
-                let gen = self.target_gen.load(Ordering::SeqCst);
+                let gen = {
+                    let g = self.target_gen.load(Ordering::Acquire);
+                    if g != 0 { g } else { self.ensure_handoff() }
+                };
                 if gen != 0
                     && LIVE_SESSION_GEN.load(Ordering::SeqCst) == gen
                     && !self.hid_spawned.swap(true, Ordering::SeqCst)
                 {
+                    let (eff_udid, eff_tr, eff_ip) = self
+                        .effective_meta
+                        .lock()
+                        .map(|m| m.clone())
+                        .unwrap_or_else(|_| {
+                            (
+                                self.udid.clone(),
+                                self.transport_label.clone(),
+                                self.wifi_ip.clone(),
+                            )
+                        });
                     if let Some(stop) = self.hid_stop.lock().ok().and_then(|g| g.clone()) {
                         spawn_deferred_airplay_hid_companion(
-                            self.udid.clone(),
-                            self.transport_label.clone(),
-                            self.wifi_ip.clone(),
+                            eff_udid,
+                            eff_tr,
+                            eff_ip,
                             gen,
                             stop,
                         );
@@ -2884,28 +2987,29 @@ impl crate::airplay::AirPlaySink for HandoffAirPlaySink {
     }
 
     fn on_frame(&self, avcc_payload: Vec<u8>, is_keyframe: bool) {
-        let gen = self.target_gen.load(Ordering::SeqCst);
+        let gen = self.target_gen.load(Ordering::Acquire);
+        let gen = if gen != 0 { gen } else { self.ensure_handoff() };
         if gen != 0 {
             let _ = global_on_physical_h264_avcc_frame(gen, avcc_payload, is_keyframe);
         }
     }
 
     fn on_decrypt_failure(&self) {
-        let gen = self.target_gen.load(Ordering::SeqCst);
+        let gen = self.target_gen.load(Ordering::Acquire);
         if gen != 0 {
             global_on_airplay_decrypt_failure(gen);
         }
     }
 
     fn on_tcp_packet(&self, _kind: u8) {
-        let gen = self.target_gen.load(Ordering::SeqCst);
+        let gen = self.target_gen.load(Ordering::Acquire);
         if gen != 0 {
             global_on_airplay_tcp_packet(gen);
         }
     }
 
     fn on_mirror_loop_state(&self, alive: bool) {
-        let gen = self.target_gen.load(Ordering::SeqCst);
+        let gen = self.target_gen.load(Ordering::Acquire);
         if gen != 0 {
             global_on_airplay_mirror_loop_state(gen, alive);
         }
@@ -2923,22 +3027,27 @@ pub fn start_airplay_handoff_standby(
 ) -> Result<(u16, String), String> {
     // Always construct a fresh HandoffAirPlaySink and AirPlayServer so any prior stalled
     // or half-handed-off attempt is cleanly replaced and mDNS immediately re-bursts on LAN.
+    let udid_s = udid.unwrap_or("").trim().to_string();
+    let tr_s = transport_label.trim().to_string();
+    let ip_s = wifi_ip.unwrap_or("").trim().to_string();
     let sink = Arc::new(HandoffAirPlaySink {
         target_gen: AtomicU64::new(0),
         handed_off: AtomicBool::new(false),
         hid_spawned: AtomicBool::new(false),
         hid_stop: Mutex::new(None),
-        udid: udid.unwrap_or("").trim().to_string(),
-        transport_label: transport_label.trim().to_string(),
-        wifi_ip: wifi_ip.unwrap_or("").trim().to_string(),
+        effective_meta: Mutex::new((udid_s.clone(), tr_s.clone(), ip_s.clone())),
+        udid: udid_s,
+        transport_label: tr_s,
+        wifi_ip: ip_s,
         airplay_name: crate::airplay::DEFAULT_RECEIVER_NAME.to_string(),
         airplay_port: AtomicU32::new(0),
     });
-    let (port, name) = crate::airplay::start_global_airplay_receiver(
+    let (port, name) = crate::airplay::start_global_airplay_receiver_with_peer_hint(
         Some(crate::airplay::DEFAULT_RECEIVER_NAME),
         None,
         sink.clone(),
         true,
+        wifi_ip,
     )?;
     sink.airplay_port.store(u32::from(port), Ordering::Relaxed);
     crate::diag_log::record(
@@ -2953,6 +3062,72 @@ pub fn cancel_airplay_handoff_standby() {
     if !is_airplay_active() {
         crate::airplay::stop_global_airplay_receiver();
     }
+}
+
+/// Instantly switches an active AirPlay session back to CoreDevice HEVC (`Auto` mode) by
+/// tearing down the AirPlay RTSP server (releasing iOS audio back to iPhone speaker immediately)
+/// and resuming `DisplayService` over the ALREADY-OPEN CoreDevice HID tunnel (~250 ms, 0 ms HID
+/// dropout, 0 Virtual Camera disconnect). Returns `None` if no reusable CoreDevice tunnel is live.
+pub fn switch_airplay_to_coredevice_seamless() -> Option<String> {
+    if !crate::physical_stream::can_resume_live_tunnel_display() {
+        return None;
+    }
+    crate::airplay::stop_global_airplay_receiver();
+    let (owner_token, reused_stop, is_wifi) =
+        crate::physical_stream::begin_live_tunnel_handoff_to_display()?;
+    clear_latest_airplay_avcc_snapshot();
+    reset_airplay_video_queue_dropped();
+    reset_hevc_bitrate_telemetry();
+
+    let new_gen = LIVE_SESSION_GEN
+        .fetch_add(1, Ordering::SeqCst)
+        .saturating_add(1);
+    PHYSICAL_SESSION_ACTIVE_GEN.store(new_gen, Ordering::SeqCst);
+    PHYSICAL_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+
+    let status_json = {
+        let mut g = mirror_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        g.stop_cooldown_until_ms = 0;
+        g.transport = if is_wifi { "wifi".to_string() } else { "usb".to_string() };
+        g.phase = "running".to_string();
+        g.error = None;
+        g.reconnecting = false;
+        g.wait_for_first_frame = true;
+        g.tunnel_active = true;
+        g.frames_received = 0;
+        g.last_keyframe = None;
+        g.mirror_route = "coredevice_hevc".to_string();
+        g.airplay_active = false;
+        g.airplay_port = 0;
+        g.hid_control_available = true;
+        g.airplay_avcc_count = 0;
+        g.airplay_video_frames = 0;
+        g.airplay_idr_count = 0;
+        g.airplay_delta_frames = 0;
+        g.airplay_decrypt_failures = 0;
+        g.airplay_tcp_packets_read = 0;
+        g.airplay_mirror_loop_count = 0;
+        g.live_chunks_broadcasted = 0;
+        g.stage = "connecting".to_string();
+        g.stage_progress = 75;
+        g.stage_step = 4;
+        g.stage_title = "Switching to Auto...".to_string();
+        g.stage_detail = "Resuming H.265/HEVC stream (iPhone audio active)...".to_string();
+        g.note = None;
+        g.audio.screen_transport = g.transport.clone();
+        g.audio.screen_phase = "running".to_string();
+        g.codec = CodecHeader::default();
+        g.screen_status_json(now_epoch_ms())
+    };
+    {
+        let mut slot = live_worker_stop_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(reused_stop);
+    }
+    crate::physical_stream::commit_live_tunnel_handoff_to_display(owner_token, new_gen);
+    crate::diag_log::record("airplay", "seamless_handoff_triggered airplay->coredevice");
+    Some(status_json)
 }
 
 /// Starts a native Pure-Rust AirPlay H.264 receiver session (`hybrid_airplay_h264` for iOS 17.4–26.x
@@ -3012,11 +3187,12 @@ pub fn start_airplay_mirror_session(
         advertise_mdns,
         stop,
     });
-    let (port, airplay_name) = crate::airplay::start_global_airplay_receiver(
+    let (port, airplay_name) = crate::airplay::start_global_airplay_receiver_with_peer_hint(
         Some(crate::airplay::DEFAULT_RECEIVER_NAME),
         bind_port,
         sink,
         advertise_mdns,
+        wifi_ip,
     )?;
 
     let route_str = "airplay_standalone";
@@ -3050,9 +3226,9 @@ pub fn start_airplay_mirror_session(
         g.stage = "waiting_airplay".to_string();
         g.stage_progress = 20;
         g.stage_step = 2;
-        g.stage_title = "Menunggu Screen Mirroring iPhone".to_string();
+        g.stage_title = "Waiting for iPhone Screen Mirroring".to_string();
         g.stage_detail =
-            "Buka Control Center di iPhone → Screen Mirroring → pilih 'iPhone Link'".to_string();
+            "Open Control Center on iPhone → Screen Mirroring → select 'iPhone Link'".to_string();
         g.note = Some(g.stage_detail.clone());
         g.audio.screen_transport = tr.to_string();
         g.audio.screen_phase = "starting".to_string();
@@ -3152,9 +3328,9 @@ fn global_start_screen_inner(
         g.stage = "connecting".to_string();
         g.stage_progress = 5;
         g.stage_step = 4;
-        g.stage_title = "Mulai stream".to_string();
-        g.stage_detail = "Menunggu frame pertama H.265/HEVC 60fps.".to_string();
-        g.note = Some("Menunggu frame video pertama...".to_string());
+        g.stage_title = "Starting stream".to_string();
+        g.stage_detail = "Waiting for first H.265/HEVC 60fps frame...".to_string();
+        g.note = Some("Waiting for first video frame...".to_string());
         g.audio.screen_phase = "starting".to_string();
         MIRROR_STREAM_ACTIVE.store(false, Ordering::SeqCst);
     } else {
@@ -3163,8 +3339,8 @@ fn global_start_screen_inner(
         g.stage = "streaming".to_string();
         g.stage_progress = 100;
         g.stage_step = 4;
-        g.stage_title = "Mulai stream".to_string();
-        g.stage_detail = "Menerima frame H.265/HEVC 60fps.".to_string();
+        g.stage_title = "Streaming".to_string();
+        g.stage_detail = "Receiving H.265/HEVC 60fps frames.".to_string();
         g.note = None;
         g.audio.screen_phase = "running".to_string();
         MIRROR_STREAM_ACTIVE.store(true, Ordering::SeqCst);
@@ -3229,7 +3405,7 @@ pub fn global_set_screen_error(udid: Option<&str>, transport: &str, err_msg: &st
     g.error = Some(clean_err.clone());
     g.note = Some(clean_err.clone());
     g.stage_step = 0;
-    g.stage_title = "Koneksi gagal".to_string();
+    g.stage_title = "Connection failed".to_string();
     g.stage_detail = clean_err;
     g.tunnel_active = false;
     g.audio.screen_phase = "error".to_string();

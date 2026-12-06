@@ -11,7 +11,7 @@
 //! - Deterministic `stop: Arc<AtomicBool>` + `JoinHandle::join()` (`<= 150 ms` port release, 0 `AddrInUse`).
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,12 +28,15 @@ use super::mirror::run_mirror_listener;
 use super::pair::PairVerify;
 use super::rtsp::{RtspReader, RtspRequest, RtspResponse};
 use super::{
-    disable_udp_connreset, inc_trace_event_accept, inc_trace_event_rx, inc_trace_feedback,
-    inc_trace_ntp_rx, inc_trace_ntp_tx, inc_trace_teardown, record_airplay_trace, session_key,
-    set_trace_ntp_err, stream_key_iv, wait_udp_readable, AirPlaySink, AirPlayState,
+    configure_low_latency_udp, disable_udp_connreset, inc_trace_event_accept, inc_trace_event_rx,
+    inc_trace_feedback, inc_trace_ntp_rx, inc_trace_ntp_tx, inc_trace_teardown, is_private_lan_ip,
+    record_airplay_trace, secure_zeroize, session_key, set_trace_ntp_err, stream_key_iv,
+    wait_udp_readable, AirPlaySink, AirPlayState,
 };
 
 const NTP_EPOCH_DELTA: u64 = 2_208_988_800;
+const MAX_AIRPLAY_RTSP_CLIENTS: usize = 8;
+const MAX_EVENT_BODY_BYTES: usize = 64 * 1024;
 
 /// Binds a TCP listener on `0.0.0.0:{port}` with `SO_REUSEADDR` so rapid restart never hits `AddrInUse`.
 #[cfg(windows)]
@@ -193,13 +196,14 @@ fn spawn_timing_udp(
     let sock = UdpSocket::bind(crate::connection::bind_addr_v4(0))?;
     let port = sock.local_addr()?.port();
     let _ = disable_udp_connreset(&sock);
+    configure_low_latency_udp(&sock, 256 * 1024, 256 * 1024, 0xB8);
     let _ = sock.set_nonblocking(true);
     let handle = std::thread::Builder::new()
         .name("airplay-timing".into())
         .spawn(move || {
             let mut buf = [0u8; 64];
-            let peer_target = peer_ip
-                .and_then(normalize_peer_ip)
+            let pinned_ip = peer_ip.and_then(normalize_peer_ip);
+            let peer_target = pinned_ip
                 .filter(|_| their_timing_port > 0)
                 .map(|ip| SocketAddr::new(ip, their_timing_port));
             let mut last_query: Option<Instant> = None;
@@ -258,6 +262,12 @@ fn spawn_timing_udp(
                 loop {
                     match sock.recv_from(&mut buf) {
                         Ok((n, src)) => {
+                            let src_norm = normalize_peer_ip(src.ip());
+                            if src_norm.is_none_or(|ip| !is_private_lan_ip(ip))
+                                || pinned_ip.is_some_and(|exp| src_norm != Some(exp))
+                            {
+                                continue;
+                            }
                             drained_any = true;
                             if n >= 32 && (buf[1] == 0xD2 || (buf[1] & 0x7F) == 0x52) {
                                 inc_trace_ntp_rx();
@@ -318,7 +328,7 @@ fn spawn_timing_udp(
                     }
                 }
                 if !drained_any {
-                    let _ = wait_udp_readable(&sock, 20);
+                    let _ = wait_udp_readable(&sock, 15);
                 }
             }
         })?;
@@ -343,17 +353,32 @@ fn try_process_event_buffer(stream: &mut TcpStream, buf: &mut Vec<u8>) {
         let is_http = first.contains("HTTP/");
         let mut clen: usize = 0;
         let mut cseq: Option<String> = None;
-        for line in lines {
+        for line in lines.take(64) {
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
                 if kl == "content-length" {
                     clen = v.trim().parse::<usize>().unwrap_or(0);
                 } else if kl == "cseq" {
-                    cseq = Some(v.trim().to_string());
+                    let digits: String = v
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .take(16)
+                        .collect();
+                    if !digits.is_empty() {
+                        cseq = Some(digits);
+                    }
                 }
             }
         }
-        let total = hdr_end + 4 + clen;
+        if clen > MAX_EVENT_BODY_BYTES {
+            buf.clear();
+            break;
+        }
+        let Some(total) = hdr_end.checked_add(4).and_then(|v| v.checked_add(clen)) else {
+            buf.clear();
+            break;
+        };
         if buf.len() < total {
             break;
         }
@@ -380,10 +405,14 @@ fn try_process_event_buffer(stream: &mut TcpStream, buf: &mut Vec<u8>) {
 /// Accepts every incoming connection immediately (`<= 10 ms`), logs `event_accept` / `event_eof`,
 /// replies `200 OK` to any framed RTSP/HTTP request arriving on the channel while keeping every
 /// connection alive (NEVER closing on `WouldBlock` or audio `TEARDOWN type=96`).
-fn spawn_event_tcp(stop: Arc<AtomicBool>) -> io::Result<(u16, JoinHandle<()>)> {
+fn spawn_event_tcp(
+    expected_peer_ip: Option<IpAddr>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<(u16, JoinHandle<()>)> {
     let listener = TcpListener::bind(crate::connection::bind_addr_v4(0))?;
     let port = listener.local_addr()?.port();
     let _ = listener.set_nonblocking(true);
+    let pinned_ip = expected_peer_ip.and_then(normalize_peer_ip);
     let handle = std::thread::Builder::new()
         .name("airplay-event".into())
         .spawn(move || {
@@ -391,7 +420,14 @@ fn spawn_event_tcp(stop: Arc<AtomicBool>) -> io::Result<(u16, JoinHandle<()>)> {
             let mut next_conn_id: u64 = 0;
             let mut drain_buf = [0u8; 2048];
             while !stop.load(Ordering::Relaxed) {
-                while let Ok((s, _)) = listener.accept() {
+                while let Ok((s, peer_addr)) = listener.accept() {
+                    let src_norm = normalize_peer_ip(peer_addr.ip());
+                    if src_norm.is_none_or(|ip| !is_private_lan_ip(ip))
+                        || pinned_ip.is_some_and(|exp| src_norm != Some(exp))
+                    {
+                        drop(s);
+                        continue;
+                    }
                     crate::wifi::configure_low_latency_std_tcp(&s);
                     let _ = s.set_nonblocking(true);
                     next_conn_id = next_conn_id.saturating_add(1);
@@ -452,7 +488,7 @@ fn spawn_event_tcp(stop: Arc<AtomicBool>) -> io::Result<(u16, JoinHandle<()>)> {
                             revents: 0,
                         });
                     }
-                    let rc = unsafe { WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, 100) };
+                    let rc = unsafe { WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, 15) };
                     if rc < 0 {
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -478,6 +514,10 @@ impl ManagedWorker {
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     fn stop_and_join(&mut self) {
@@ -554,6 +594,20 @@ impl RtspSession {
     }
 
     fn stop_all(&mut self) {
+        // Signal ALL workers first in parallel before joining so teardown completes in <= 15 ms
+        // instead of summing each worker's WSAPoll timeout sequentially (~300 ms).
+        if let Some(ref w) = self.mirror_worker {
+            w.signal_stop();
+        }
+        if let Some(ref w) = self.audio_worker {
+            w.signal_stop();
+        }
+        if let Some(ref w) = self.timing_worker {
+            w.signal_stop();
+        }
+        if let Some(ref w) = self.event_worker {
+            w.signal_stop();
+        }
         self.stop_mirror();
         self.stop_audio();
         if let Some(mut w) = self.timing_worker.take() {
@@ -572,6 +626,12 @@ impl RtspSession {
 impl Drop for RtspSession {
     fn drop(&mut self) {
         self.stop_all();
+        if let Some(ref mut k) = self.aeskey {
+            secure_zeroize(k);
+        }
+        if let Some(ref mut iv) = self.eiv {
+            secure_zeroize(iv);
+        }
     }
 }
 
@@ -677,8 +737,10 @@ fn dispatch_rtsp(
             (RtspResponse::ok().octet_stream(id.public_key.to_vec()), false)
         }
         ("POST", p) if p == "/pair-verify" || p.ends_with("/pair-verify") => {
-            let reply = sess.pair.handle(id, &req.body);
-            (RtspResponse::ok().octet_stream(reply), false)
+            match sess.pair.handle_checked(id, &req.body) {
+                Ok(reply) => (RtspResponse::ok().octet_stream(reply), false),
+                Err(_) => (RtspResponse::status(403, "Forbidden"), true),
+            }
         }
         ("POST", p) if p == "/fp-setup" || p.ends_with("/fp-setup") => {
             match sess.fairplay.handle(&req.body) {
@@ -862,7 +924,7 @@ fn handle_setup(
             Err(_) => 0,
         };
         let e_stop = Arc::new(AtomicBool::new(false));
-        let event_port = match spawn_event_tcp(e_stop.clone()) {
+        let event_port = match spawn_event_tcp(sess.peer_ip, e_stop.clone()) {
             Ok((p, h)) => {
                 sess.event_worker = Some(ManagedWorker::new(e_stop, h));
                 p
@@ -939,10 +1001,11 @@ fn handle_setup(
                 let sink_clone = sink.clone();
                 let mirror_stop = Arc::new(AtomicBool::new(false));
                 let m_stop_bg = mirror_stop.clone();
+                let peer_pin = sess.peer_ip;
                 if let Ok(h) = std::thread::Builder::new()
                     .name("airplay-mirror-rx".into())
                     .spawn(move || {
-                        run_mirror_listener(listener, skey, siv, sink_clone, m_stop_bg);
+                        run_mirror_listener(listener, skey, siv, peer_pin, sink_clone, m_stop_bg);
                     })
                 {
                     sess.mirror_worker = Some(ManagedWorker::new(mirror_stop, h));
@@ -963,6 +1026,12 @@ fn handle_setup(
                 let ct = plist_opt_u64(sd.get("ct")).unwrap_or(8);
                 let sr = plist_opt_u64(sd.get("sr")).unwrap_or(44_100) as u32;
                 let spf = plist_opt_u64(sd.get("spf")).unwrap_or(480) as usize;
+                let their_ctrl_port = plist_opt_u64(sd.get("controlPort")).unwrap_or(0) as u16;
+                let peer_ctrl_target = sess
+                    .peer_ip
+                    .and_then(normalize_peer_ip)
+                    .filter(|_| their_ctrl_port > 0)
+                    .map(|ip| SocketAddr::new(ip, their_ctrl_port));
                 let audio_key = sess.aeskey.unwrap_or([0u8; 16]);
                 let audio_iv = sess.eiv.unwrap_or([0u8; 16]);
                 if let Ok((dp, cp, h)) = spawn_airplay_audio_worker(
@@ -971,6 +1040,8 @@ fn handle_setup(
                     ct,
                     sr,
                     spf,
+                    sess.peer_ip,
+                    peer_ctrl_target,
                     sess.audio_flush_epoch.clone(),
                     audio_stop.clone(),
                 ) {
@@ -1031,12 +1102,30 @@ impl AirPlayServer {
         sink: Arc<dyn AirPlaySink>,
         advertise_mdns: bool,
     ) -> Result<Self, String> {
+        Self::start_with_peer_hint(name, port, id, sink, advertise_mdns, None)
+    }
+
+    /// Starts the AirPlay receiver and optionally unicasts initial mDNS announces to `peer_hint_ip`.
+    pub fn start_with_peer_hint(
+        name: impl Into<String>,
+        port: u16,
+        id: AirPlayIdentity,
+        sink: Arc<dyn AirPlaySink>,
+        advertise_mdns: bool,
+        peer_hint_ip: Option<Ipv4Addr>,
+    ) -> Result<Self, String> {
         let name = name.into();
+        // Pre-load playfair.dll in the background immediately so FairPlay SETUP has 0 ms disk scan.
+        let _ = std::thread::Builder::new()
+            .name("airplay-fp-prewarm".into())
+            .spawn(|| {
+                let _ = super::fairplay::ensure_loaded();
+            });
         let listener = bind_tcp_reuseaddr(port)
-            .map_err(|e| format!("AirPlay RTSP bind port {port} gagal: {e}"))?;
+            .map_err(|e| format!("AirPlay RTSP bind port {port} failed: {e}"))?;
         let actual_port = listener
             .local_addr()
-            .map_err(|e| format!("AirPlay local_addr gagal: {e}"))?
+            .map_err(|e| format!("AirPlay local_addr failed: {e}"))?
             .port();
         let _ = listener.set_nonblocking(true);
 
@@ -1046,7 +1135,7 @@ impl AirPlayServer {
                 name: &name,
                 hevc: false,
             };
-            MdnsAdvertiser::start(&info, actual_port).ok()
+            MdnsAdvertiser::start_with_peer_hint(&info, actual_port, peer_hint_ip).ok()
         } else {
             None
         };
@@ -1065,7 +1154,24 @@ impl AirPlayServer {
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer_addr)) => {
+                            let peer_norm = normalize_peer_ip(peer_addr.ip());
+                            if peer_norm.is_none_or(|ip| !is_private_lan_ip(ip)) {
+                                record_airplay_trace("rtsp_reject", "non_lan_peer");
+                                drop(stream);
+                                continue;
+                            }
+                            let over_cap = if let Ok(mut list) = clients_bg.lock() {
+                                list.retain(|w| !w.is_finished());
+                                list.len() >= MAX_AIRPLAY_RTSP_CLIENTS
+                            } else {
+                                false
+                            };
+                            if over_cap {
+                                record_airplay_trace("rtsp_reject", "client_cap");
+                                drop(stream);
+                                continue;
+                            }
                             let id_c = id.clone();
                             let name_c = name_bg.clone();
                             let sink_c = sink.clone();
@@ -1102,7 +1208,7 @@ impl AirPlayServer {
                                     events: 0x0100, // POLLRDNORM
                                     revents: 0,
                                 };
-                                let _ = unsafe { WSAPoll(&mut pfd, 1, 35) };
+                                let _ = unsafe { WSAPoll(&mut pfd, 1, 10) };
                             }
                             #[cfg(not(windows))]
                             std::thread::sleep(Duration::from_millis(5));
@@ -1134,6 +1240,9 @@ impl AirPlayServer {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(ref mdns) = self.mdns {
+            mdns.signal_stop();
+        }
         record_airplay_trace("session_stop", "receiver_stop");
         if let Some(mut mdns) = self.mdns.take() {
             mdns.stop();

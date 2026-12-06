@@ -9,11 +9,36 @@ pub const DEFAULT_PORT: u16 = 7100;
 pub const MODEL: &str = "AppleTV3,2";
 pub const SOURCE_VERSION: &str = "220.68";
 pub const PI: &str = "2e388006-13ba-4041-9a67-25dd4a43d536";
-/// Advertised H.264 sweet-spot HD+ Retina display dimensions (`2160 x 2160` @ 60 fps):
-/// - Portrait (`9:19.5` modern iPhone): `~994 x 2160` (`2.15 MP`, 4x sharper than `498 x 1080`,
-///   while cutting ~29% Wi-Fi encode/TCP/WebCodecs pixel load vs `2560 x 2560` for ultra-low latency!)
-/// - Landscape (`19.5:9`): `~2160 x 994` (`2.15 MP` crisp 60 fps)
+/// Default advertised H.264 Retina display dimensions (`2160 x 2160` @ 60 fps).
 pub const DISPLAY_SIZE: (u32, u32) = (2160, 2160);
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static AIRPLAY_TARGET_DIM: AtomicU32 = AtomicU32::new(1920);
+static AIRPLAY_TARGET_FPS: AtomicU32 = AtomicU32::new(30);
+
+/// Configures the AirPlay advertised display resolution and max FPS from a preset string:
+/// - `"720p30"`  -> `1280 x 1280 @ 30 fps` (lowest iPhone heat)
+/// - `"1080p30"` -> `1920 x 1920 @ 30 fps` (balanced webcam + low heat)
+/// - `"1080p60"` -> `1920 x 1920 @ 60 fps` (smooth 1080p)
+/// - `"2k60"`    -> `2160 x 2160 @ 60 fps` (ultra sharp)
+pub fn set_airplay_resolution_preset(preset: &str) {
+    let (dim, fps) = match preset.trim().to_ascii_lowercase().as_str() {
+        "720p30" | "720p" | "low" => (1280, 30),
+        "1080p60" => (1920, 60),
+        "2k60" | "2160p" | "ultra" | "max" => (2160, 60),
+        _ => (1920, 30), // "1080p30" default
+    };
+    AIRPLAY_TARGET_DIM.store(dim, Ordering::SeqCst);
+    AIRPLAY_TARGET_FPS.store(fps, Ordering::SeqCst);
+}
+
+/// Returns the active AirPlay advertised `(width, height, max_fps)`.
+pub fn get_airplay_display_preset() -> (u32, u32, u32) {
+    let dim = AIRPLAY_TARGET_DIM.load(Ordering::Acquire).clamp(720, 2560);
+    let fps = AIRPLAY_TARGET_FPS.load(Ordering::Acquire).clamp(15, 60);
+    (dim, dim, fps)
+}
 
 /// Apple TV 3 AirPlay feature mask; bit 42 (`0x400` in hi) enables HEVC (`false` -> `0` forces H.264).
 pub fn feature_bits(hevc: bool) -> (u32, u32) {
@@ -120,7 +145,7 @@ impl ReceiverInfo<'_> {
         }
 
         let (lo, hi) = feature_bits(self.hevc);
-        let (w, h) = DISPLAY_SIZE;
+        let (w, h, fps) = get_airplay_display_preset();
         let dict_of = |items: Vec<(&str, Value)>| -> Value {
             let mut d = Dictionary::new();
             for (k, v) in items {
@@ -177,8 +202,8 @@ impl ReceiverInfo<'_> {
                 ("widthPixels", Value::from(w as u64)),
                 ("heightPixels", Value::from(h as u64)),
                 ("rotation", Value::Boolean(false)),
-                ("refreshRate", Value::Real(1.0 / 60.0)),
-                ("maxFPS", Value::from(60u64)),
+                ("refreshRate", Value::Real(1.0 / (fps as f64))),
+                ("maxFPS", Value::from(fps as u64)),
                 ("overscanned", Value::Boolean(false)),
                 ("features", Value::from(14u64)),
             ])]),

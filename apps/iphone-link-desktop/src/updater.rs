@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PUBLIC_GITHUB_REPO_URL: &str = "https://github.com/wahyuabrory/iphone-link";
 
 /// Current desktop application semantic version.
-pub const CURRENT_VERSION: &str = "6.0.0";
+pub const CURRENT_VERSION: &str = "6.1.0";
 
 /// Derives the GitHub Releases REST API URL at runtime from `PUBLIC_GITHUB_REPO_URL`.
 pub fn github_releases_api_url() -> String {
@@ -1185,14 +1185,14 @@ mod tests {
         let stale_payload = r#"{"ok":true,"status":"update_available","latestVersion":"4.0.0","updateAvailable":true,"channel":"stable"}"#;
         cache.apply_worker_payload(stale_payload, "stable");
         assert!(!cache.update_available);
-        assert_eq!(cache.current_version, "6.0.0");
-        assert_eq!(cache.latest_version, "6.0.0");
+        assert_eq!(cache.current_version, "6.1.0");
+        assert_eq!(cache.latest_version, "6.1.0");
         assert_eq!(cache.status, "up_to_date");
 
-        let newer_payload = r#"{"ok":true,"status":"update_available","latestVersion":"6.0.1","updateAvailable":true,"downloadUrl":"https://example.com/v6.0.1.zip","channel":"stable"}"#;
+        let newer_payload = r#"{"ok":true,"status":"update_available","latestVersion":"6.1.1","updateAvailable":true,"downloadUrl":"https://example.com/v6.1.1.zip","channel":"stable"}"#;
         cache.apply_worker_payload(newer_payload, "stable");
         assert!(cache.update_available);
-        assert_eq!(cache.latest_version, "6.0.1");
+        assert_eq!(cache.latest_version, "6.1.1");
         assert_eq!(cache.status, "update_available");
     }
 
@@ -1250,10 +1250,10 @@ mod tests {
         let obj_base = "https://objects.githubusercontent.com/github-production-release-asset";
         let releases_json = format!(
             concat!(
-                r#"[{{"tag_name":"v6.3.0","draft":true,"prerelease":false,"html_url":"{rel}/tag/v6.3.0","body":"Draft","assets":[{{"name":"iPhone-Link-Win64-Native-Rust-v6.3.0.zip","browser_download_url":"{rel}/download/v6.3.0/iPhone-Link-Win64-Native-Rust-v6.3.0.zip"}}]}},"#,
-                r#"{{"tag_name":"v6.2.0-beta.1","draft":false,"prerelease":true,"html_url":"{rel}/tag/v6.2.0-beta.1","body":"Beta channel release","assets":[{{"name":"iPhone-Link-v6.2.0-beta.1-Setup.exe","browser_download_url":"{rel}/download/v6.2.0-beta.1/iPhone-Link-v6.2.0-beta.1-Setup.exe"}},{{"name":"iPhone-Link-Win64-Native-Rust-v6.2.0-beta.1.zip","browser_download_url":"{rel}/download/v6.2.0-beta.1/iPhone-Link-Win64-Native-Rust-v6.2.0-beta.1.zip"}}]}},"#,
-                r#"{{"tag_name":"v6.1.0","draft":false,"prerelease":false,"html_url":"{rel}/tag/v6.1.0","body":"Stable v6.1.0 release","assets":[{{"name":"iPhone-Link-v6.1.0-Setup.exe","browser_download_url":"{rel}/download/v6.1.0/iPhone-Link-v6.1.0-Setup.exe"}},{{"name":"iPhone-Link-Win64-Native-Rust-v6.1.0.zip","browser_download_url":"{rel}/download/v6.1.0/iPhone-Link-Win64-Native-Rust-v6.1.0.zip"}}]}},"#,
-                r#"{{"tag_name":"v6.0.0","draft":false,"prerelease":false,"html_url":"{rel}/tag/v6.0.0","body":"Baseline v6.0.0","assets":[{{"name":"iPhone-Link-Win64-Native-Rust-v6.0.0.zip","browser_download_url":"{rel}/download/v6.0.0/iPhone-Link-Win64-Native-Rust-v6.0.0.zip"}}]}}]"#
+                r#"[{{"tag_name":"v6.4.0","draft":true,"prerelease":false,"html_url":"{rel}/tag/v6.4.0","body":"Draft","assets":[{{"name":"iPhone-Link-Win64-Native-Rust-v6.4.0.zip","browser_download_url":"{rel}/download/v6.4.0/iPhone-Link-Win64-Native-Rust-v6.4.0.zip"}}]}},"#,
+                r#"{{"tag_name":"v6.3.0-beta.1","draft":false,"prerelease":true,"html_url":"{rel}/tag/v6.3.0-beta.1","body":"Beta channel release","assets":[{{"name":"iPhone-Link-v6.3.0-beta.1-Setup.exe","browser_download_url":"{rel}/download/v6.3.0-beta.1/iPhone-Link-v6.3.0-beta.1-Setup.exe"}},{{"name":"iPhone-Link-Win64-Native-Rust-v6.3.0-beta.1.zip","browser_download_url":"{rel}/download/v6.3.0-beta.1/iPhone-Link-Win64-Native-Rust-v6.3.0-beta.1.zip"}}]}},"#,
+                r#"{{"tag_name":"v6.2.0","draft":false,"prerelease":false,"html_url":"{rel}/tag/v6.2.0","body":"Stable v6.2.0 release","assets":[{{"name":"iPhone-Link-v6.2.0-Setup.exe","browser_download_url":"{rel}/download/v6.2.0/iPhone-Link-v6.2.0-Setup.exe"}},{{"name":"iPhone-Link-Win64-Native-Rust-v6.2.0.zip","browser_download_url":"{rel}/download/v6.2.0/iPhone-Link-Win64-Native-Rust-v6.2.0.zip"}}]}},"#,
+                r#"{{"tag_name":"v6.1.0","draft":false,"prerelease":false,"html_url":"{rel}/tag/v6.1.0","body":"Baseline v6.1.0","assets":[{{"name":"iPhone-Link-Win64-Native-Rust-v6.1.0.zip","browser_download_url":"{rel}/download/v6.1.0/iPhone-Link-Win64-Native-Rust-v6.1.0.zip"}}]}}]"#
             ),
             rel = rel_base
         );
@@ -1278,16 +1278,16 @@ mod tests {
 
         let api_url = format!("http://127.0.0.1:{port}/repos/releases");
         let stable_res = check_github_updates_native("stable", Some(&api_url));
-        assert!(stable_res.update_available, "stable channel MUST detect v6.1.0");
-        assert_eq!(stable_res.latest_version, "6.1.0");
+        assert!(stable_res.update_available, "stable channel MUST detect v6.2.0");
+        assert_eq!(stable_res.latest_version, "6.2.0");
         assert_eq!(stable_res.status, "update_available");
         assert!(!stable_res.offline_fallback);
-        assert!(stable_res.download_url.contains("Win64-Native-Rust-v6.1.0.zip") || stable_res.download_url.contains("v6.1.0-Setup.exe"));
+        assert!(stable_res.download_url.contains("Win64-Native-Rust-v6.2.0.zip") || stable_res.download_url.contains("v6.2.0-Setup.exe"));
         assert!(is_allowed_github_release_url(&stable_res.release_url));
 
         let beta_res = check_github_updates_native("beta", Some(&api_url));
-        assert!(beta_res.update_available, "beta channel MUST detect v6.2.0-beta.1");
-        assert_eq!(beta_res.latest_version, "6.2.0-beta.1");
+        assert!(beta_res.update_available, "beta channel MUST detect v6.3.0-beta.1");
+        assert_eq!(beta_res.latest_version, "6.3.0-beta.1");
         assert!(!beta_res.offline_fallback);
 
         let _ = srv.join();
@@ -1295,7 +1295,7 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         for req in reqs.iter() {
             let low = req.to_ascii_lowercase();
-            assert!(low.contains("user-agent: iphone-link/6.0.0"), "missing User-Agent header: {req}");
+            assert!(low.contains("user-agent: iphone-link/6.1.0"), "missing User-Agent header: {req}");
             assert!(low.contains("accept: application/vnd.github+json"), "missing GitHub Accept header: {req}");
         }
 

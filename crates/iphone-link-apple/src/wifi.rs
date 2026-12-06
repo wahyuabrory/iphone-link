@@ -1631,6 +1631,39 @@ pub(crate) fn arp_private_lan_ips() -> Vec<String> {
     }
 }
 
+/// Fast bounded (< 150 ms) usbmuxd Network IP lookup for `udid` (typically resolves in 5-25 ms).
+/// Returns `(device_udid, lan_ipv4)` when Apple Mobile Device Service already tracks the iPhone on LAN.
+pub async fn usbmux_network_ip_fast(udid: Option<&str>, timeout_ms: u64) -> Option<(String, String)> {
+    if crate::connection::is_loopback_only_test_mode() {
+        return None;
+    }
+    let target_udid = udid.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let fut = async move {
+        let mut mux = usbmux().await.ok()?;
+        let devs = mux.get_devices().await.ok()?;
+        for dev in devs {
+            if let Connection::Network(IpAddr::V4(v4)) = dev.connection_type {
+                if target_udid.as_deref().is_none_or(|u| dev.udid == u) {
+                    let ip = v4.to_string();
+                    if is_ip_on_local_subnets(&ip) {
+                        return Some((dev.udid, ip));
+                    }
+                }
+            }
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_millis(timeout_ms.clamp(40, 500)), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Sync wrapper around `usbmux_network_ip_fast` for non-async callers (e.g. launch pre-warm).
+pub fn usbmux_network_ip_fast_sync(udid: Option<&str>, timeout_ms: u64) -> Option<String> {
+    block_on(usbmux_network_ip_fast(udid, timeout_ms)).map(|(_, ip)| ip)
+}
+
 /// Discovers an iPhone LAN IP across usbmux Network -> cached `last_ip` -> ARP -> Unicast DNS-SD -> Parallel `/24` scan.
 pub fn discover_iphone_ip_on_lan(udid: Option<&str>, timeout_ms: u64) -> Option<String> {
     // 0. Check usbmuxd Network entries first (< 10ms)
@@ -2097,7 +2130,7 @@ fn probe_single_wifi_device_with_mdns_cache(
             paired: true,
             status_text: offline_label,
             status_tone: "warn".into(),
-            message: "Perangkat ter-pairing untuk Wi-Fi tetapi tidak terdeteksi di LAN saat ini. Pastikan iPhone menyala, Wi-Fi aktif, dan terhubung ke jaringan yang sama.".into(),
+            message: "Device is paired for Wi-Fi but not detected on the current LAN. Make sure your iPhone is awake and on the same Wi-Fi network.".into(),
         };
     }
 
@@ -2217,9 +2250,9 @@ pub fn get_wifi_status(selected_udid: Option<&str>, probe_network: bool) -> Wifi
                 .map(|ip| format!(" (IP: {ip})"))
                 .unwrap_or_default();
             let status_text = if last_ip.is_some() {
-                "✓ Wi‑Fi siap (Terhubung di LAN)".to_string()
+                "Wi-Fi ready (Connected on LAN)".to_string()
             } else {
-                "✓ Wi‑Fi siap".to_string()
+                "Wi-Fi ready".to_string()
             };
             return WifiStatusPayload {
                 paired: paired_list,
@@ -2229,7 +2262,7 @@ pub fn get_wifi_status(selected_udid: Option<&str>, probe_network: bool) -> Wifi
                 method: "cached".into(),
                 status_text,
                 status_tone: "ok".into(),
-                note: format!("Mirroring CoreDevice via Wi‑Fi tanpa kabel siap{ip_note}."),
+                note: format!("Wireless CoreDevice Wi-Fi mirroring ready{ip_note}."),
                 udid: Some(target_udid),
                 devices: devices_map,
             };
@@ -2240,9 +2273,9 @@ pub fn get_wifi_status(selected_udid: Option<&str>, probe_network: bool) -> Wifi
             reachable: false,
             ip: last_ip,
             method: "cached".into(),
-            status_text: "🔌 Colok kabel USB 1x untuk aktifkan mode Wi‑Fi".into(),
+            status_text: "Plug USB cable once to enable Wi-Fi mode".into(),
             status_tone: "bad".into(),
-            note: "iPhone belum pernah diatur untuk Wi-Fi. Colokkan kabel USB dan klik 'Atur Wi-Fi'.".into(),
+            note: "iPhone has not been paired for Wi-Fi yet. Plug USB cable and click Setup Wi-Fi.".into(),
             udid: Some(target_udid),
             devices: devices_map,
         };
@@ -2466,7 +2499,7 @@ pub fn prepare_wifi_over_usb(udid: Option<&str>) -> Result<WifiPairResult, Strin
                 crate::diag_log::record("wifi_pair", &format!("rp_pair_failed: {e}"));
                 let clean = crate::diag_log::sanitize_ui_no_raw_udid(&e);
                 return Err(format!(
-                    "RemotePairing Wi-Fi gagal ({clean}). Pastikan layar iPhone terbuka, sudah ketuk Trust, dan tidak sedang mirroring."
+                    "Wi-Fi RemotePairing failed ({clean}). Make sure iPhone is unlocked, trusted, and not currently mirroring."
                 ));
             }
         }

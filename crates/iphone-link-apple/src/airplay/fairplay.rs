@@ -152,6 +152,14 @@ pub struct FairPlay {
     keymsg: Option<Vec<u8>>,
 }
 
+impl Drop for FairPlay {
+    fn drop(&mut self) {
+        if let Some(ref mut km) = self.keymsg {
+            super::secure_zeroize(km);
+        }
+    }
+}
+
 impl FairPlay {
     /// Handles a `POST /fp-setup` payload:
     /// - Stage 1 (`16 bytes`, `req[4] == 0x03`) -> `142 bytes`
